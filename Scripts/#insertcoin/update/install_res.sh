@@ -86,7 +86,9 @@ function identify_folder {
 #   des_config=$USB/config
 #else
   des_games=$SD/games
-  des_mame=$des_games/mame
+  # mame folder really used by MiSTer (micro SD or USB, see insertcoin_mame_storage.sh)
+  MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
+  des_mame=$MAME_DIR
   des_arcade=$SD/_Arcade
   des_core=$des_arcade/cores
   des_alt=$des_arcade/_alternatives
@@ -309,10 +311,15 @@ then
       if [ -d "$file" ];
       then
          #echo "Games : $dir"
-         if [ ! -d "$des_games/$dir" ];
+         # MAME ROMs go to the mame folder used by MiSTer (micro SD or USB)
+         dest_dir="$des_games/$dir"
+         if [ "$dir" == "mame" ]; then
+            dest_dir="$des_mame"
+         fi
+         if [ ! -d "$dest_dir" ];
          then
-            #echo "Creating : $des_games/$dir"
-            mkdir "$des_games/$dir"
+            #echo "Creating : $dest_dir"
+            mkdir -p "$dest_dir"
             #if [ -d "$des_games/$dir" ];
             #then
             #   echo "$des_games/$dir"
@@ -321,10 +328,10 @@ then
          for file in "$games/$dir"/*; do
             f=$(basename -- "$file")
             #echo "File $f"
-            if [ ! -f "$des_games/$dir/$f" ]; then
+            if [ ! -f "$dest_dir/$f" ]; then
                #echo -e "$games/$dir/$f                                                   "
-               cp -f "$games/$dir/$f" "$des_games/$dir/$f"
-               touch "$des_games/$dir/$f"
+               cp -f "$games/$dir/$f" "$dest_dir/$f"
+               touch "$dest_dir/$f"
             fi
          done
       fi

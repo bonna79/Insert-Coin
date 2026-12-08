@@ -29,7 +29,9 @@ then
      #echo "local Uni-bios deployed"
    fi
    if test -f "$addon/neogeo.zip"; then
-     cp $addon/neogeo.zip /media/fat/games/mame
+     MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
+     mkdir -p "$MAME_DIR"
+     cp $addon/neogeo.zip "$MAME_DIR"
      #echo "local Uni-bios deployed in mame folder"
    fi
    if test -d "$addon/_ic/_#Saturn"; then

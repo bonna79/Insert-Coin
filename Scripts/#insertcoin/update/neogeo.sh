@@ -21,7 +21,9 @@ function identify_folder {
 #   des_mame=$des_games/mame
 #else
    des_games=$SD/games
-   des_mame=$des_games/mame
+   # mame folder really used by MiSTer (micro SD or USB, see insertcoin_mame_storage.sh)
+   MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
+   des_mame=$MAME_DIR
 #fi
 if ! [ -d "$des_games" ]; then
    mkdir $des_games
@@ -100,7 +102,7 @@ identify_folder
 echo "Updating neogeo roms $NEOGEO"
 
 #delete all zero file in games/mame
-find "/media/fat/games/mame" -size 0 -delete
+find "$des_mame" -size 0 -delete
 
 neo "2020bb.zip"
 neo "3countb.zip"
