@@ -12,6 +12,8 @@
 #   - find and remove duplicate ROMs
 #   - migrate the whole games/mame folder to another device
 #   - check that every .mra file resolves to an existing ROM zip
+#   - keep a ROM database (rom_db.tsv: the quick verification only reads new
+#     or changed ROMs) and a history of every operation (history.log)
 #   - keep all settings in mame_storage.ini (edited from the menu)
 #
 #  How MiSTer finds MAME ROMs (Main_MiSTer: file_io.cpp findPrefixDir() and
@@ -29,7 +31,10 @@
 #  Usage:
 #   insertcoin_mame_storage.sh               interactive menu
 #   insertcoin_mame_storage.sh --download    download missing ROMs (no menu)
-#   insertcoin_mame_storage.sh --verify      verify ROMs already present
+#   insertcoin_mame_storage.sh --verify [--full]  verify ROMs already present
+#                                            (--full also re-reads unchanged ROMs)
+#   insertcoin_mame_storage.sh --history     operation history and errors
+#   insertcoin_mame_storage.sh --db-status   ROM database summary
 #   insertcoin_mame_storage.sh --duplicates [--yes]  report (and remove) duplicates
 #   insertcoin_mame_storage.sh --check-mra   check .mra -> ROM resolution
 #   insertcoin_mame_storage.sh --print-mame-dir   folder MiSTer actually uses
@@ -37,7 +42,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.3.0"
+MS_VERSION="1.4.0"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -454,6 +459,147 @@ ms_meta_load() {  # fills MS_META_SIZE / MS_META_MD5 ; cached copy used offline
 }
 
 # =============================================================================
+#  ROM database and history
+#   rom_db.tsv  one line per ROM file that was checked:
+#      path  size  mtime  md5  status(ok|bad)  reason  epoch  source
+#   The file is a journal: new lines are appended (an interrupted job keeps
+#   what it already checked), the last line of a path wins, status "del"
+#   forgets it. ms_romdb_compact rewrites it with one line per path.
+#   A ROM whose size and date did not change since an "ok" check is not read
+#   again by the quick verification.
+#   history.log  what every operation did: one line per event, tab separated
+#      date  operation  result  file  detail
+#   with a RIEPILOGO line at the end of each operation.
+# =============================================================================
+MS_RDB="${MS_RDB:-$MS_WORK/rom_db.tsv}"
+MS_HIST="${MS_HIST:-$MS_WORK/history.log}"
+MS_HIST_MAX="${MS_HIST_MAX:-20000}"
+declare -A MS_RDB_E=()
+
+ms_romdb_load() {  # fills MS_RDB_E[path]="size<TAB>mtime<TAB>md5<TAB>status<TAB>reason<TAB>epoch<TAB>source"
+   local p rest
+   MS_RDB_E=()
+   [ -s "$MS_RDB" ] || return 0
+   while IFS=$'\t' read -r p rest; do
+      [ -n "$p" ] && MS_RDB_E["$p"]="$rest"
+   done < <(awk -F'\t' 'NF >= 5 { if (!($1 in a)) o[++n] = $1; a[$1] = $0 }
+      END { for (i = 1; i <= n; i++) { split(a[o[i]], f, "\t"); if (f[5] != "del") print a[o[i]] } }' "$MS_RDB")
+   return 0
+}
+
+ms_romdb_put() {  # path status reason source [md5] [size] [mtime]
+   # no empty fields ("-"): bash "read" with IFS=tab would merge them
+   local p="$1" st="$2" why="${3//$'\t'/ }" src="${4:--}" md5="${5:--}" size="${6:-}" mt="${7:-}" now line
+   [ -n "$why" ] || why="-"
+   [ -n "$size" ] || size=$(ms_size "$p")
+   [ -n "$mt" ] || mt=$(stat -c %Y -- "$p" 2>/dev/null || echo 0)
+   now=$(date +%s)
+   line="$size"$'\t'"$mt"$'\t'"$md5"$'\t'"$st"$'\t'"$why"$'\t'"$now"$'\t'"$src"
+   MS_RDB_E["$p"]="$line"
+   mkdir -p "$MS_WORK" 2>/dev/null
+   printf '%s\t%s\n' "$p" "$line" >> "$MS_RDB" 2>/dev/null
+   return 0
+}
+
+ms_romdb_forget() {  # path [source]
+   unset 'MS_RDB_E["$1"]'
+   [ -s "$MS_RDB" ] || return 0
+   printf '%s\t0\t0\t-\tdel\t-\t%s\t%s\n' "$1" "$(date +%s)" "${2:--}" >> "$MS_RDB" 2>/dev/null
+   return 0
+}
+
+ms_romdb_move() {  # old_path new_path source : the file was copied and verified identical
+   local e md5 st why
+   e="${MS_RDB_E[$1]:-}"
+   if [ -n "$e" ]; then
+      IFS=$'\t' read -r _ _ md5 st why _ _ <<< "$e"
+      ms_romdb_forget "$1" "$3"
+      [ "$md5" = "-" ] && md5=""
+      ms_romdb_put "$2" "$st" "$why" "$3" "$md5"
+   else
+      ms_romdb_forget "$2" "$3"   # unknown copy: must be verified again
+   fi
+}
+
+# 0 = the quick verification can trust the last check of this file
+ms_romdb_fresh() {  # path size mtime want_md5
+   local e esize emt emd5 est
+   e="${MS_RDB_E[$1]:-}"
+   [ -n "$e" ] || return 1
+   IFS=$'\t' read -r esize emt emd5 est _ <<< "$e"
+   [ "$est" = ok ] && [ "$esize" = "$2" ] && [ "$emt" = "$3" ] || return 1
+   [ -z "$4" ] || [ "$MS_CFG_VERIFY_MD5" != 1 ] || [ "$emd5" = "$4" ]
+}
+
+ms_romdb_compact() {  # one line per path, deleted entries dropped ; atomic
+   local t="$MS_RDB.new"
+   if [ -f "$MS_RDB" ]; then
+      awk -F'\t' 'NF >= 5 { if (!($1 in a)) o[++n] = $1; a[$1] = $0 }
+         END { for (i = 1; i <= n; i++) { split(a[o[i]], f, "\t"); if (f[5] != "del") print a[o[i]] } }' "$MS_RDB" > "$t" &&
+         mv -f -- "$t" "$MS_RDB"
+      rm -f -- "$t"
+   fi
+   if [ -f "$MS_HIST" ] && [ "$(wc -l < "$MS_HIST")" -gt "$MS_HIST_MAX" ]; then
+      tail -n "$MS_HIST_MAX" "$MS_HIST" > "$MS_HIST.new" && mv -f -- "$MS_HIST.new" "$MS_HIST"
+   fi
+   return 0
+}
+
+ms_hist() {  # operation result file detail
+   mkdir -p "$MS_WORK" 2>/dev/null
+   printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" "${3//$'\t'/ }" "${4//$'\t'/ }" >> "$MS_HIST" 2>/dev/null
+   return 0
+}
+
+ms_hist_run() {  # operation summary : end of an operation
+   ms_hist "$1" RIEPILOGO "" "$2"
+   ms_romdb_compact
+}
+
+ms_romdb_stats() {  # dir -> report of the ROMs of the Insert-Coin list in dir
+   local dir="$1" names=() name e st ok=0 bad=0 never=0 missing=0 last=""
+   ms_romdb_load
+   mapfile -t names < <(ms_rom_list 2>/dev/null)
+   for name in "${names[@]}"; do
+      if [ ! -e "$dir/$name" ]; then missing=$(( missing + 1 )); continue; fi
+      e="${MS_RDB_E[$dir/$name]:-}"
+      IFS=$'\t' read -r _ _ _ st _ <<< "$e"
+      case "$st" in ok) ok=$(( ok + 1 )) ;; bad) bad=$(( bad + 1 )) ;; *) never=$(( never + 1 )) ;; esac
+   done
+   [ -f "$MS_HIST" ] && last=$(awk -F'\t' '$2 == "VERIFICA" && $3 == "RIEPILOGO" { l = $1 } END { print l }' "$MS_HIST")
+   echo "Database ROM: $MS_RDB"
+   echo "Cartella: $dir"
+   echo "ROM nell'elenco Insert-Coin: ${#names[@]}"
+   echo "  verificate e corrette: $ok"
+   echo "  non valide (da riscaricare): $bad"
+   echo "  presenti ma mai verificate: $never"
+   echo "  mancanti: $missing"
+   echo "Ultima verifica: ${last:-mai}"
+   if [ "$bad" -gt 0 ]; then
+      echo
+      echo "ROM non valide:"
+      for name in "${names[@]}"; do
+         e="${MS_RDB_E[$dir/$name]:-}"
+         IFS=$'\t' read -r _ _ _ st why _ <<< "$e"
+         [ "$st" = bad ] && echo "  $name: $why"
+      done
+   fi
+   return 0
+}
+
+ms_hist_summary() {  # -> RIEPILOGO lines, newest first
+   [ -s "$MS_HIST" ] || { echo "Storico vuoto."; return 0; }
+   awk -F'\t' '$3 == "RIEPILOGO" { printf "%s  %-12s %s\n", $1, $2, $5 }' "$MS_HIST" | tail -n 200 | ms_tac
+}
+
+ms_hist_errors() {  # -> error events, newest first
+   [ -s "$MS_HIST" ] || { echo "Storico vuoto."; return 0; }
+   awk -F'\t' '$3 == "ERRORE" { printf "%s  %-12s %s: %s\n", $1, $2, $4, $5 }' "$MS_HIST" | tail -n 300 | ms_tac
+}
+
+ms_tac() { awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }'; }
+
+# =============================================================================
 #  Verified download of one ROM
 #   return 0 = downloaded and verified, 2 = already present, 1 = failed
 #   MS_LAST_MSG holds the reason
@@ -462,6 +608,7 @@ ms_check_file() {  # file name -> 0 good, 1 bad (MS_LAST_MSG = reason)
    local f="$1" name="$2" want_size want_md5 got
    want_size="${MS_META_SIZE[$name]:-}"
    want_md5="${MS_META_MD5[$name]:-}"
+   MS_LAST_MD5=""
    if [ ! -s "$f" ]; then MS_LAST_MSG="file vuoto o mancante"; return 1; fi
    if [ -n "$want_size" ]; then
       got=$(ms_size "$f")
@@ -469,6 +616,7 @@ ms_check_file() {  # file name -> 0 good, 1 bad (MS_LAST_MSG = reason)
    fi
    if [ "$MS_CFG_VERIFY_MD5" = 1 ] && [ -n "$want_md5" ]; then
       got=$(ms_md5 "$f")
+      MS_LAST_MD5="$got"
       if [ "$got" != "$want_md5" ]; then MS_LAST_MSG="MD5 errato"; return 1; fi
    fi
    if [ "$MS_CFG_VERIFY_ZIP" = 1 ] && ! ms_zip_ok "$f"; then
@@ -526,12 +674,16 @@ ms_download_rom() {
       fi
       rmdir "$tmpdir" 2>/dev/null
       ms_log "$name: downloaded and verified ($attempt)"
+      [ -n "$MS_LAST_MD5" ] || MS_LAST_MD5="$before"
+      ms_romdb_put "$target" ok "scaricata e verificata" "${MS_OP:-DOWNLOAD}" "$MS_LAST_MD5"
+      ms_hist "${MS_OP:-DOWNLOAD}" OK "$target" "scaricata e verificata (tentativo $attempt)"
       MS_LAST_MSG="ok"
       return 0
    done
    rm -f -- "$tmp"
    rmdir "$tmpdir" 2>/dev/null
    ms_log "$name: FAILED: $MS_LAST_MSG"
+   ms_hist "${MS_OP:-DOWNLOAD}" ERRORE "$target" "$MS_LAST_MSG"
    return 1
 }
 
@@ -569,8 +721,10 @@ ms_prepare_dest() {
 }
 
 ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
-   local names=() name i=0 n ok=0 skip=0 fail=0 rc need=0 free failed=()
-   if ! ms_prepare_dest; then ms_say "$MS_C_RED" "Errore: $MS_LAST_MSG"; return 1; fi
+   local names=() name i=0 n ok=0 skip=0 fail=0 rc need=0 free failed=() never=0 known_bad=0 e st
+   MS_OP=DOWNLOAD
+   if ! ms_prepare_dest; then ms_say "$MS_C_RED" "Errore: $MS_LAST_MSG"; ms_hist DOWNLOAD ERRORE "" "$MS_LAST_MSG"; return 1; fi
+   ms_romdb_load
    ms_status_warnings
    mapfile -t names < <(ms_rom_list)
    n=${#names[@]}
@@ -593,6 +747,9 @@ ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
       i=$(( i + 1 ))
       if [ -s "$MS_DEST/$name" ]; then
          skip=$(( skip + 1 ))
+         e="${MS_RDB_E[$MS_DEST/$name]:-}"; st=""
+         [ -n "$e" ] && IFS=$'\t' read -r _ _ _ st _ <<< "$e"
+         case "$st" in ok) ;; bad) known_bad=$(( known_bad + 1 )) ;; *) never=$(( never + 1 )) ;; esac
          (( i % 100 == 0 )) && ms_progress $(( i * 100 / n )) "Controllo ROM presenti ($i/$n)"
          continue
       fi
@@ -612,6 +769,10 @@ ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
       echo "ROM non scaricate: ${failed[*]}"
       echo "Elenco errori: $MS_WORK/failed.lst"
    fi
+   if [ "$never" -gt 0 ] || [ "$known_bad" -gt 0 ]; then
+      ms_say "$MS_C_YELLOW" "Nel database: $never ROM presenti mai verificate, $known_bad segnate non valide (usa 'Verifica integrita' ROM')."
+   fi
+   ms_hist_run DOWNLOAD "$MS_DEST: $ok scaricate, $skip gia' presenti, $fail errori ($never mai verificate, $known_bad non valide nel database)"
    if [ "$MS_CFG_DUP_AFTER_DOWNLOAD" = 1 ]; then
       ms_dup_scan && ms_dup_delete
    fi
@@ -619,35 +780,72 @@ ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
 }
 
 # Verify ROMs already present ; writes MS_WORK/bad.lst
+#   mode "quick" (default): ROMs whose size and date did not change since an
+#   "ok" check in the database are not read again ; "full": read everything
 ms_verify_existing() {
-   local names=() name n=0 bad=0 good=0 unknown=0 dest
+   local mode="${1:-quick}" names=() name n=0 bad=0 good=0 unknown=0 cached=0 dest total i=0
+   local size mt f p want
+   declare -A cur=()
    dest=$(ms_dest_dir)
    : > "$MS_WORK/bad.lst" 2>/dev/null || { mkdir -p "$MS_WORK"; : > "$MS_WORK/bad.lst"; }
    [ -d "$dest" ] || { ms_say "$MS_C_RED" "$dest non esiste."; return 1; }
    ms_meta_load || ms_say "$MS_C_YELLOW" "Metadati archive.org non disponibili: solo test zip."
    mapfile -t names < <(ms_rom_list)
-   ms_say "$MS_C_BLUE" "Verifica ROM in $dest ..."
+   total=${#names[@]}
+   ms_progress 0 "Lettura database e dimensioni dei file..."
+   ms_romdb_load
+   # size and date of every file with one process
+   while IFS='|' read -r size mt f; do
+      [ -n "$f" ] && cur["${f##*/}"]="$size|$mt"
+   done < <(find "$dest" -maxdepth 1 -type f -exec stat -c '%s|%Y|%n' {} + 2>/dev/null)
+   if [ "$mode" = full ]; then
+      ms_say "$MS_C_BLUE" "Verifica completa ROM in $dest (rilettura di tutti i file)..."
+   else
+      ms_say "$MS_C_BLUE" "Verifica ROM in $dest (solo nuove o cambiate dall'ultimo controllo)..."
+   fi
    for name in "${names[@]}"; do
-      [ -e "$dest/$name" ] || continue
+      i=$(( i + 1 ))
+      p="$dest/$name"
+      [ -e "$p" ] || continue
       n=$(( n + 1 ))
-      ms_progress $(( n * 100 / ${#names[@]} )) "Verifica ROM $n: $name\\ncorrette $good - non valide $bad"
-      if ms_check_file "$dest/$name" "$name"; then
+      size=""; mt=""
+      if [ -n "${cur[$name]:-}" ]; then size="${cur[$name]%%|*}"; mt="${cur[$name]#*|}"; fi
+      want="${MS_META_MD5[$name]:-}"
+      if [ "$mode" != full ] && [ -n "$size" ] && ms_romdb_fresh "$p" "$size" "$mt" "$want" &&
+         { [ -z "${MS_META_SIZE[$name]:-}" ] || [ "${MS_META_SIZE[$name]}" = "$size" ]; }; then
+         good=$(( good + 1 )); cached=$(( cached + 1 ))
+         [ -n "${MS_META_SIZE[$name]:-}" ] || unknown=$(( unknown + 1 ))
+         (( cached % 50 == 0 )) && ms_progress $(( i * 100 / total )) "Verifica ROM $n: $name (gia' controllata)\\ncorrette $good - non valide $bad - dal database $cached"
+         continue
+      fi
+      ms_progress $(( i * 100 / total )) "Verifica ROM $n: $name\\ncorrette $good - non valide $bad - dal database $cached"
+      if ms_check_file "$p" "$name"; then
          good=$(( good + 1 ))
          [ -n "${MS_META_SIZE[$name]:-}" ] || unknown=$(( unknown + 1 ))
+         ms_romdb_put "$p" ok "verificata" VERIFICA "$MS_LAST_MD5" "$size" "$mt"
       else
          bad=$(( bad + 1 ))
          printf '%s\t%s\n' "$name" "$MS_LAST_MSG" >> "$MS_WORK/bad.lst"
+         ms_romdb_put "$p" bad "$MS_LAST_MSG" VERIFICA "$MS_LAST_MD5" "$size" "$mt"
+         ms_hist VERIFICA ERRORE "$p" "$MS_LAST_MSG"
       fi
    done
    ms_progress 100 "Fatto"; ms_progress_end
    ms_say "$MS_C_BLUE" "Verificate $n ROM: $good corrette, $bad da riscaricare ($unknown senza riferimento archive.org)."
+   if [ "$cached" -gt 0 ]; then
+      echo "Di queste $cached erano gia' state controllate e non sono cambiate (database): non rilette."
+      echo "Per rileggere tutto usa la verifica completa."
+   fi
+   ms_hist_run VERIFICA "$dest ($mode): $n ROM, $good corrette ($cached dal database), $bad non valide"
    [ "$bad" -eq 0 ]
 }
 
 ms_redownload_bad() {  # keeps the old file until the new one is verified
    local name reason dest bakdir ok=0 fail=0 n i=0
    dest=$(ms_dest_dir)
+   MS_OP=RISCARICA
    ms_prepare_dest || { ms_say "$MS_C_RED" "Errore: $MS_LAST_MSG"; return 1; }
+   ms_romdb_load
    bakdir="$dest/$MS_TMP_NAME/old"
    mkdir -p "$bakdir" || return 1
    n=$(wc -l < "$MS_WORK/bad.lst" | tr -d ' ')
@@ -666,6 +864,7 @@ ms_redownload_bad() {  # keeps the old file until the new one is verified
    done < "$MS_WORK/bad.lst"
    rmdir "$bakdir" "$dest/$MS_TMP_NAME" 2>/dev/null
    ms_say "$MS_C_BLUE" "Riscaricate: $ok, errori: $fail"
+   ms_hist_run RISCARICA "$dest: $ok riscaricate, $fail errori (originale tenuto)"
    [ "$fail" -eq 0 ]
 }
 
@@ -817,13 +1016,17 @@ ms_dup_delete() {  # deletes what ms_dup_scan marked as safe
    [ -s "$MS_WORK/dup_delete.lst" ] || return 0
    while IFS=$'\t' read -r f reason; do
       [ -n "$f" ] && [ -f "$f" ] || continue
-      if rm -f -- "$f"; then n=$(( n + 1 )); ms_log "deleted duplicate: $f ($reason)"; fi
+      if rm -f -- "$f"; then
+         n=$(( n + 1 )); ms_log "deleted duplicate: $f ($reason)"
+         ms_romdb_forget "$f" DUPLICATI; ms_hist DUPLICATI ELIMINATO "$f" "$reason"
+      fi
    done < "$MS_WORK/dup_delete.lst"
    while IFS= read -r d; do       # clean empty temp folders
       rmdir "$d/$MS_TMP_NAME" 2>/dev/null
    done < <(ms_all_mame_dirs)
    : > "$MS_WORK/dup_delete.lst"
    ms_say "$MS_C_BLUE" "Eliminati $n file duplicati."
+   ms_hist_run DUPLICATI "eliminati $n file duplicati"
 }
 
 # =============================================================================
@@ -1090,6 +1293,7 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
    if ms_same_dir "$src" "$dst"; then echo "Sorgente e destinazione coincidono." | tee -a "$rep"; return 1; fi
    if ! ms_write_test "$dst"; then echo "Test di scrittura/lettura fallito su $dst" | tee -a "$rep"; return 1; fi
    ms_restore_backups "$src"
+   ms_romdb_load
 
    echo "Analisi di $src in corso (calcolo spazio necessario)..."
    local size total=0 count=0
@@ -1121,6 +1325,7 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
          if [ "$(ms_size "$f")" = "$(ms_size "$dst/$rel")" ] && [ "$(ms_md5 "$f")" = "$(ms_md5 "$dst/$rel")" ]; then
             rm -f -- "$f"; dups=$(( dups + 1 ))
             ms_log "migrate: $rel already in destination, source copy removed"
+            ms_romdb_forget "$f" MIGRAZIONE
             continue
          fi
          # two different copies: keep the better one in the destination, the
@@ -1145,11 +1350,14 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
          printf '[%d/%d] %s (sostituisce la copia peggiore) ... ' "$i" "$total" "$rel"
          if ms_swap_copies "$f" "$dst/$rel"; then
             replaced=$(( replaced + 1 )); echo "OK"
+            ms_romdb_forget "$f" MIGRAZIONE; ms_romdb_forget "$dst/$rel" MIGRAZIONE
+            ms_hist MIGRAZIONE SOSTITUITO "$dst/$rel" "copia di $src migliore: $MS_PICK_WHY"
             printf '%s\t%s\n' "$f" "scartata (era in $dst), sostituita da quella migliore: $MS_PICK_WHY" >> "$discard"
             echo "SOSTITUITA: $dst/$rel con la copia di $src ($MS_PICK_WHY)" >> "$rep"
          else
             errors=$(( errors + 1 )); echo "ERRORE (file lasciati come prima)"
             echo "ERRORE sostituzione: $dst/$rel" >> "$rep"
+            ms_hist MIGRAZIONE ERRORE "$dst/$rel" "sostituzione con la copia di $src fallita"
          fi
          continue
       fi
@@ -1163,12 +1371,14 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
          if [ "$(ms_size "$f")" = "$(ms_size "$tmp")" ] && [ "$(ms_md5 "$f")" = "$(ms_md5 "$tmp")" ] && mv -f -- "$tmp" "$dst/$rel"; then
             sync
             rm -f -- "$f"; moved=$(( moved + 1 )); echo "OK"
+            ms_romdb_move "$f" "$dst/$rel" MIGRAZIONE
             continue
          fi
       fi
       rm -f -- "$tmp"
       errors=$(( errors + 1 )); echo "ERRORE (sorgente conservata)"
       echo "ERRORE copia: $f" >> "$rep"
+      ms_hist MIGRAZIONE ERRORE "$f" "copia in $dst fallita, sorgente conservata"
    done < <(find "$src" -path "$src/$MS_TMP_NAME" -prune -o -type f -print0 2>/dev/null)
    ms_progress 100 "Pulizia cartelle vuote..."; ms_progress_end
    rmdir "$dst/$MS_TMP_NAME" 2>/dev/null
@@ -1186,6 +1396,7 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
       if [ -d "$src" ]; then echo "La cartella $src contiene ancora file."; else echo "Cartella $src rimossa (vuota)."; fi
    } >> "$rep"
    ms_log "migrate $src -> $dst: moved=$moved dups=$dups different=$conflicts replaced=$replaced errors=$errors"
+   ms_hist_run MIGRAZIONE "$src -> $dst: $moved spostati, $dups gia' presenti, $conflicts copie diverse ($replaced sostituite), $errors errori"
    [ "$errors" -eq 0 ]
 }
 
@@ -1230,10 +1441,11 @@ ms_delete_discarded() {  # deletes the files listed by the last migration
    [ -s "$MS_WORK/migrate_discarded.lst" ] || return 0
    while IFS=$'\t' read -r f why; do
       [ -n "$f" ] && [ -f "$f" ] || continue
-      rm -f -- "$f" && { n=$(( n + 1 )); ms_log "deleted discarded duplicate: $f ($why)"; }
+      rm -f -- "$f" && { n=$(( n + 1 )); ms_log "deleted discarded duplicate: $f ($why)"; ms_romdb_forget "$f" MIGRAZIONE; ms_hist MIGRAZIONE ELIMINATO "$f" "$why"; }
       rmdir -- "${f%/*}" 2>/dev/null
    done < "$MS_WORK/migrate_discarded.lst"
    : > "$MS_WORK/migrate_discarded.lst"
+   ms_romdb_compact
    echo "$n"
 }
 
@@ -1270,14 +1482,14 @@ ms_delete_unused() {  # dir mode(dups|all) ; writes MS_WORK/unused_report.txt
       i=$(( i + 1 ))
       ms_progress $(( i * 100 / total )) "File $i di $total: $rel\\neliminati $del - tenuti $kept"
       if [ "$mode" = all ]; then
-         rm -f -- "$f" && del=$(( del + 1 ))
+         rm -f -- "$f" && { del=$(( del + 1 )); ms_romdb_forget "$f" NON_USATE; }
          continue
       fi
       # dups: delete only when the active folder has an identical copy
       if [ -n "$eff" ] && [ -f "$eff/$rel" ] && [ "$(ms_size "$eff/$rel")" = "$size" ] &&
          [ "$(stat -c '%d:%i' -- "$f" 2>/dev/null)" != "$(stat -c '%d:%i' -- "$eff/$rel" 2>/dev/null)" ] &&
          [ "$(ms_md5 "$f")" = "$(ms_md5 "$eff/$rel")" ]; then
-         rm -f -- "$f" && del=$(( del + 1 ))
+         rm -f -- "$f" && { del=$(( del + 1 )); ms_romdb_forget "$f" NON_USATE; }
       else
          kept=$(( kept + 1 ))
          echo "TENUTO (non presente o diverso in ${eff:-cartella attiva}): $f" >> "$rep"
@@ -1291,6 +1503,7 @@ ms_delete_unused() {  # dir mode(dups|all) ; writes MS_WORK/unused_report.txt
       if [ -d "$dir" ]; then echo "La cartella $dir contiene ancora file."; else echo "Cartella $dir rimossa."; fi
    } >> "$rep"
    ms_log "delete unused ($mode) $dir: deleted=$del kept=$kept"
+   ms_hist_run NON_USATE "$dir ($mode): $del eliminati, $kept tenuti"
    return 0
 }
 
@@ -1398,6 +1611,7 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
    ms_progress 100 "Fatto"; ms_progress_end
    MS_MRA_SUMMARY="MRA: $total ROM richieste, $missing mancanti ($elsewhere in altre cartelle), CRC diversi: ${crcres#* }"
    ms_log "$MS_MRA_SUMMARY"
+   ms_hist_run MRA "$MS_MRA_SUMMARY"
    [ "$missing" -eq 0 ]
 }
 
@@ -1406,6 +1620,7 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
 # =============================================================================
 ms_insertcoin_prepare() {  # 0 = use MS_DEST, 1 = integration off, 2 = unavailable
    ms_config_load
+   MS_OP=INSERTCOIN
    [ "$MS_CFG_USE_IN_INSERTCOIN" = 1 ] || return 1
    if ! ms_prepare_dest; then
       echo -e "${MS_C_RED}MAME: $MS_LAST_MSG - download ROM MAME saltato.${MS_C_NC}"
@@ -1691,6 +1906,26 @@ ms_menu_settings() {
    done
 }
 
+ms_menu_history() {
+   local c v="$MS_WORK/history.view"
+   while true; do
+      c=$(ms_ui_menu "Storico, errori e registro" "Storico: $MS_HIST\nDatabase ROM: $MS_RDB" \
+         s "Storico operazioni (riepiloghi, dal piu' recente)" \
+         e "Errori registrati (dal piu' recente)" \
+         d "Stato database ROM (verificate, non valide, mai verificate)" \
+         l "Registro tecnico (ultime 300 righe)") || return 0
+      case "$c" in
+         s) ms_hist_summary > "$v"; ms_ui_text "Storico operazioni" "$v" ;;
+         e) { ms_hist_errors; } > "$v"; [ -s "$v" ] || echo "Nessun errore registrato." > "$v"
+            ms_ui_text "Errori registrati" "$v" ;;
+         d) clear 2>/dev/null; echo "Lettura database..."
+            ms_romdb_stats "$(ms_dest_dir)" > "$v"; ms_ui_text "Stato database ROM" "$v" ;;
+         l) if [ -f "$MS_LOG" ]; then tail -n 300 "$MS_LOG" > "$v"; ms_ui_text "Registro tecnico" "$v"
+            else ms_ui_msg "$MS_TITLE" "Registro vuoto."; fi ;;
+      esac
+   done
+}
+
 ms_status_text() {
    local eff
    eff=$(ms_effective_mame_dir)
@@ -1701,7 +1936,7 @@ ms_status_text() {
 }
 
 ms_main_menu() {
-   local c
+   local c vm
    mkdir -p "$MS_WORK" 2>/dev/null
    exec 3>&1
    while true; do
@@ -1715,13 +1950,16 @@ ms_main_menu() {
          6 "ROM non usate da MiSTer (es. su SD): sposta o elimina" \
          7 "Verifica file MRA" \
          8 "Impostazioni" \
-         9 "Mostra registro" \
+         9 "Storico, errori e registro" \
          0 "Esci") || break
       case "$c" in
          1) ms_menu_device ;;
          2) ms_run_gauge "Download ROM MAME" ms_download_all
             ms_show_output "Esito download" ;;
-         3) if ! ms_run_gauge "Verifica integrita' ROM" ms_verify_existing && [ -s "$MS_WORK/bad.lst" ]; then
+         3) vm=$(ms_ui_menu "Verifica integrita' ROM" "La verifica veloce rilegge solo le ROM nuove o cambiate dall'ultimo controllo (database).\nQuella completa rilegge tutto (lenta)." \
+               quick "Veloce: solo ROM nuove o cambiate (consigliata)" \
+               full  "Completa: rilegge e ricontrolla tutte le ROM") || continue
+            if ! ms_run_gauge "Verifica integrita' ROM" ms_verify_existing "$vm" && [ -s "$MS_WORK/bad.lst" ]; then
                ms_ui_text "ROM da riscaricare" "$MS_WORK/bad.lst"
                if ms_ui_yesno "$MS_TITLE" "Riscaricare le $(wc -l < "$MS_WORK/bad.lst" | tr -d ' ') ROM non valide?\nIl file attuale viene sostituito solo se il nuovo e' corretto."; then
                   ms_run_gauge "Nuovo download ROM non valide" ms_redownload_bad
@@ -1744,8 +1982,7 @@ ms_main_menu() {
          7) ms_run_gauge "Verifica file MRA" ms_check_mra
             ms_ui_text "Verifica MRA" "$MS_WORK/mra_report.txt" ;;
          8) ms_menu_settings ;;
-         9) if [ -f "$MS_LOG" ]; then tail -n 300 "$MS_LOG" > "$MS_WORK/log_tail.txt"; ms_ui_text "Registro" "$MS_WORK/log_tail.txt"
-            else ms_ui_msg "$MS_TITLE" "Registro vuoto."; fi ;;
+         9) ms_menu_history ;;
          0) break ;;
       esac
    done
@@ -1760,13 +1997,15 @@ ms_main() {
    case "${1:-}" in
       "")               ms_main_menu ;;
       --download)       ms_download_all ;;
-      --verify)         ms_verify_existing; local rc=$?; [ -s "$MS_WORK/bad.lst" ] && cat "$MS_WORK/bad.lst"; return $rc ;;
+      --verify)         if [ "${2:-}" = "--full" ]; then ms_verify_existing full; else ms_verify_existing quick; fi; local rc=$?; [ -s "$MS_WORK/bad.lst" ] && cat "$MS_WORK/bad.lst"; return $rc ;;
       --duplicates)     ms_dup_scan; cat "$MS_WORK/dup_report.txt"; [ "${2:-}" = "--yes" ] && ms_dup_delete; return 0 ;;
       --check-mra)      ms_check_mra; local rc=$?; cat "$MS_WORK/mra_report.txt"; return $rc ;;
+      --history)        echo "== Storico operazioni =="; ms_hist_summary; echo; echo "== Errori =="; ms_hist_errors ;;
+      --db-status)      ms_romdb_stats "$(ms_dest_dir)" ;;
       --print-mame-dir) ms_mister_mame_dir ;;
       --print-dest)     ms_dest_dir ;;
       --status)         ms_status_text ;;
-      -h|--help)        sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
+      -h|--help)        sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//' ;;
       *)                echo "Opzione sconosciuta: $1 (usa --help)"; return 2 ;;
    esac
 }
