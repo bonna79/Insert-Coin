@@ -37,7 +37,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.0.0"
+MS_VERSION="1.1.0"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -175,6 +175,33 @@ ms_fetch() {  # url -> file ; 0 on success
    fi
    rm -f -- "$out"
    return 1
+}
+
+# Progress reporting. In the menu, long jobs run behind a dialog --gauge
+# window (ms_run_gauge): the job writes "XXX/pct/text/XXX" blocks on fd 5 and
+# its normal output goes to a log shown at the end. Elsewhere: one status line.
+ms_progress() {  # pct text
+   local pct="${1:-0}"
+   [ "$pct" -lt 0 ] 2>/dev/null && pct=0
+   [ "$pct" -gt 100 ] 2>/dev/null && pct=100
+   if [ "${MS_GAUGE:-0}" = 1 ]; then
+      printf 'XXX\n%d\n%s\nXXX\n' "$pct" "$2" >&5 2>/dev/null
+   elif [ -t 2 ]; then
+      printf '\r[%3d%%] %-66.66s' "$pct" "${2//\\n/ - }" >&2
+   fi
+   return 0
+}
+
+ms_progress_end() { [ "${MS_GAUGE:-0}" = 1 ] || { [ -t 2 ] && printf '\n' >&2; }; return 0; }
+
+ms_pct() { [ "${2:-0}" -gt 0 ] 2>/dev/null && echo $(( $1 * 100 / $2 )) || echo 0; }
+
+ms_list_sizes() {  # dir [maxdepth] -> "size|path" for every file, one process
+   if [ -n "${2:-}" ]; then
+      find "$1" -maxdepth "$2" -path "$1/$MS_TMP_NAME" -prune -o -type f -exec stat -c '%s|%n' {} + 2>/dev/null
+   else
+      find "$1" -path "$1/$MS_TMP_NAME" -prune -o -type f -exec stat -c '%s|%n' {} + 2>/dev/null
+   fi
 }
 
 # =============================================================================
@@ -363,7 +390,7 @@ ms_status_warnings() {
    for d in "${dirs[@]}"; do
       [ -n "$eff" ] && ms_same_dir "$d" "$eff" && continue
       n=$(ms_count_files "$d")
-      [ "$n" -gt 0 ] && echo "Nota: $n file in $d NON sono usati da MiSTer (vedi 'Migra cartella')."
+      [ "$n" -gt 0 ] && echo "Nota: $n file in $d NON sono usati da MiSTer (voce 6 per spostarli o eliminarli)."
    done
    return 0
 }
@@ -564,7 +591,12 @@ ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
    ms_say "$MS_C_BLUE" "Download ROM MAME in $MS_DEST ($n ROM nell'elenco, da scaricare circa $(ms_human "$need"))"
    for name in "${names[@]}"; do
       i=$(( i + 1 ))
-      if [ -s "$MS_DEST/$name" ]; then skip=$(( skip + 1 )); continue; fi
+      if [ -s "$MS_DEST/$name" ]; then
+         skip=$(( skip + 1 ))
+         (( i % 100 == 0 )) && ms_progress $(( i * 100 / n )) "Controllo ROM presenti ($i/$n)"
+         continue
+      fi
+      ms_progress $(( i * 100 / n )) "ROM $i di $n: $name\\nscaricate $ok - gia' presenti $skip - errori $fail"
       printf '[%d/%d] %s ... ' "$i" "$n" "$name"
       ms_download_rom "$name" "$MS_DEST"; rc=$?
       case $rc in
@@ -573,9 +605,11 @@ ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
          *) fail=$(( fail + 1 )); failed+=("$name"); echo -e "${MS_C_RED}ERRORE: $MS_LAST_MSG${MS_C_NC}" ;;
       esac
    done
+   ms_progress 100 "Fatto"; ms_progress_end
    ms_say "$MS_C_BLUE" "Fine: $ok scaricate e verificate, $skip gia' presenti, $fail errori."
    if [ "$fail" -gt 0 ]; then
       printf '%s\n' "${failed[@]}" > "$MS_WORK/failed.lst"
+      echo "ROM non scaricate: ${failed[*]}"
       echo "Elenco errori: $MS_WORK/failed.lst"
    fi
    if [ "$MS_CFG_DUP_AFTER_DOWNLOAD" = 1 ]; then
@@ -596,7 +630,7 @@ ms_verify_existing() {
    for name in "${names[@]}"; do
       [ -e "$dest/$name" ] || continue
       n=$(( n + 1 ))
-      printf '\r%-40s' "[$n] $name"
+      ms_progress $(( n * 100 / ${#names[@]} )) "Verifica ROM $n: $name\\ncorrette $good - non valide $bad"
       if ms_check_file "$dest/$name" "$name"; then
          good=$(( good + 1 ))
          [ -n "${MS_META_SIZE[$name]:-}" ] || unknown=$(( unknown + 1 ))
@@ -605,19 +639,22 @@ ms_verify_existing() {
          printf '%s\t%s\n' "$name" "$MS_LAST_MSG" >> "$MS_WORK/bad.lst"
       fi
    done
-   echo
+   ms_progress 100 "Fatto"; ms_progress_end
    ms_say "$MS_C_BLUE" "Verificate $n ROM: $good corrette, $bad da riscaricare ($unknown senza riferimento archive.org)."
    [ "$bad" -eq 0 ]
 }
 
 ms_redownload_bad() {  # keeps the old file until the new one is verified
-   local name reason dest bakdir ok=0 fail=0
+   local name reason dest bakdir ok=0 fail=0 n i=0
    dest=$(ms_dest_dir)
    ms_prepare_dest || { ms_say "$MS_C_RED" "Errore: $MS_LAST_MSG"; return 1; }
    bakdir="$dest/$MS_TMP_NAME/old"
    mkdir -p "$bakdir" || return 1
+   n=$(wc -l < "$MS_WORK/bad.lst" | tr -d ' ')
    while IFS=$'\t' read -r name reason; do
       [ -n "$name" ] || continue
+      i=$(( i + 1 ))
+      ms_progress $(( i * 100 / n )) "Nuovo download $i di $n: $name"
       mv -f -- "$dest/$name" "$bakdir/$name" 2>/dev/null
       printf '%s (%s) ... ' "$name" "$reason"
       if ms_download_rom "$name" "$dest"; then
@@ -646,6 +683,7 @@ ms_dup_scan() {
    names_file="$MS_WORK/romlist.txt"
    ms_rom_list > "$names_file" 2>/dev/null
 
+   ms_progress 0 "Preparazione..."
    {
       echo "Controllo duplicati - destinazione: $dest"
       echo "Cartella usata da MiSTer: ${eff:-nessuna}"
@@ -653,6 +691,7 @@ ms_dup_scan() {
    } >> "$rep"
 
    # 1) leftovers: zero byte files, wget copies (name.zip.1), temporary files
+   ms_progress 2 "Ricerca file vuoti e residui di download..."
    while IFS= read -r d; do
       while IFS= read -r -d '' f; do
          printf '%s\t%s\n' "$f" "file vuoto o residuo di download" >> "$lst"
@@ -660,6 +699,7 @@ ms_dup_scan() {
    done < <(ms_all_mame_dirs)
 
    # 2) same name with different upper/lower case in one folder (ext4 drives)
+   ms_progress 8 "Ricerca nomi uguali con maiuscole/minuscole diverse..."
    while IFS= read -r d; do
       find "$d" -maxdepth 1 -type f -print 2>/dev/null | awk -F/ '
          { n = $NF; l = tolower(n); c[l]++; p[l] = p[l] "\t" $0 }
@@ -693,43 +733,72 @@ ms_dup_scan() {
 
    # 3) the same ROM in another mame folder (only when the destination is the
    #    folder MiSTer uses, otherwise deleting could remove the copies in use)
+   ms_progress 12 "Lettura cartella $dest..."
+   local -A dsize=()
+   local size total i
+   if [ -d "$dest" ]; then
+      while IFS='|' read -r size f; do
+         [ -n "$f" ] && dsize["${f#"$dest"/}"]="$size"
+      done < <(ms_list_sizes "$dest")
+   fi
    if [ -d "$dest" ] && [ -n "$eff" ] && ms_same_dir "$eff" "$dest"; then
+      local cands=() others=()
       while IFS= read -r other; do
-         ms_same_dir "$other" "$dest" && continue
-         while IFS= read -r -d '' f; do
-            rel="${f#"$other"/}"
-            case "$rel" in "$MS_TMP_NAME"/*) continue ;; esac
-            [ -s "$f" ] || continue
-            [ -f "$dest/$rel" ] || continue
-            # never delete the same physical file seen through two paths
-            [ "$(stat -c '%d:%i' -- "$f" 2>/dev/null)" = "$(stat -c '%d:%i' -- "$dest/$rel" 2>/dev/null)" ] && continue
-            if [ "$(ms_size "$f")" = "$(ms_size "$dest/$rel")" ] && [ "$(ms_md5 "$f")" = "$(ms_md5 "$dest/$rel")" ]; then
-               printf '%s\t%s\n' "$f" "copia identica di $dest/$rel" >> "$lst"
-            else
-               echo "SOLO SEGNALATO: $f diverso da $dest/$rel (tenuti entrambi)" >> "$rep"
-            fi
-         done < <(find "$other" -type f -print0 2>/dev/null)
+         ms_same_dir "$other" "$dest" || others+=("$other")
       done < <(ms_all_mame_dirs)
+      for other in "${others[@]}"; do
+         ms_progress 15 "Lettura cartella $other..."
+         while IFS='|' read -r size f; do
+            [ -n "$f" ] || continue
+            rel="${f#"$other"/}"
+            [ "$size" -gt 0 ] 2>/dev/null || continue
+            [ -n "${dsize[$rel]:-}" ] || continue
+            if [ "${dsize[$rel]}" = "$size" ]; then
+               cands+=("$f|$dest/$rel")
+            else
+               echo "SOLO SEGNALATO: $f diverso da $dest/$rel (dimensione diversa, tenuti entrambi)" >> "$rep"
+            fi
+         done < <(ms_list_sizes "$other")
+      done
+      total=${#cands[@]}; i=0
+      local pair
+      for pair in "${cands[@]}"; do
+         i=$(( i + 1 ))
+         f="${pair%%|*}"; other="${pair#*|}"
+         ms_progress $(( 20 + 60 * i / total )) "Confronto copie su altre periferiche ($i/$total)\n${f##*/}"
+         # never delete the same physical file seen through two paths
+         [ "$(stat -c '%d:%i' -- "$f" 2>/dev/null)" = "$(stat -c '%d:%i' -- "$other" 2>/dev/null)" ] && continue
+         if [ "$(ms_md5 "$f")" = "$(ms_md5 "$other")" ]; then
+            printf '%s\t%s\n' "$f" "copia identica di $other" >> "$lst"
+         else
+            echo "SOLO SEGNALATO: $f diverso da $other (tenuti entrambi)" >> "$rep"
+         fi
+      done
    elif [ -n "$eff" ] && [ -d "$dest" ]; then
       echo "Copie su altri dispositivi NON controllate: MiSTer usa $eff e non $dest." >> "$rep"
       echo "Esegui prima 'Migra cartella games/mame'." >> "$rep"
    fi
 
    # 4) same content under different names in the destination: reported only,
-   #    because each .mra asks for a precise zip name
+   #    because each .mra asks for a precise zip name. Only files with the same
+   #    size are hashed.
    if [ -d "$dest" ]; then
-      find "$dest" -maxdepth 1 -type f -iname '*.zip' -size +0 -print 2>/dev/null | while IFS= read -r f; do
-         printf '%s\t%s\n' "$(ms_size "$f")" "$f"
-      done | sort -n | awk -F'\t' '
+      local same=()
+      mapfile -t same < <(ms_list_sizes "$dest" 1 | awk -F'|' '
+         { n = $2; l = tolower(n) } l ~ /\.zip$/ && $1 > 0 { print $1 "|" n }' | sort -t'|' -k1,1n | awk -F'|' '
          { s[NR] = $1; p[NR] = $2 }
-         END { for (i = 1; i <= NR; i++) if (s[i] == s[i-1] || s[i] == s[i+1]) print p[i] }' |
-      while IFS= read -r f; do
+         END { for (i = 1; i <= NR; i++) if (s[i] == s[i-1] || s[i] == s[i+1]) print p[i] }')
+      total=${#same[@]}; i=0
+      for f in "${same[@]}"; do
+         i=$(( i + 1 ))
+         ms_progress $(( 80 + 19 * i / total )) "Confronto ROM con la stessa dimensione ($i/$total)\n${f##*/}"
          printf '%s\t%s\n' "$(ms_md5 "$f")" "$f"
       done | sort | awk -F'\t' '
          $1 == last { if (!shown) { print "SOLO SEGNALATO: contenuto identico (servono per .mra diversi): " lastp; shown = 1 }
                       print "      " $2; next }
          { last = $1; lastp = $2; shown = 0 }' >> "$rep"
    fi
+   ms_progress 100 "Fatto"
 
    sort -u -o "$lst" "$lst"
    echo >> "$rep"
@@ -810,6 +879,7 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
          fi
          continue
       fi
+      ms_progress $(( i * 100 / total )) "File $i di $total: $rel\\nspostati $moved - gia' presenti $dups - conflitti $conflicts - errori $errors"
       printf '[%d/%d] %s ... ' "$i" "$total" "$rel"
       mkdir -p "$(dirname "$dst/$rel")" || { errors=$(( errors + 1 )); echo "ERRORE"; continue; }
       tmp="$dst/$MS_TMP_NAME/migrate.part"
@@ -826,6 +896,7 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
       errors=$(( errors + 1 )); echo "ERRORE (sorgente conservata)"
       echo "ERRORE copia: $f" >> "$rep"
    done < <(find "$src" -path "$src/$MS_TMP_NAME" -prune -o -type f -print0 2>/dev/null)
+   ms_progress 100 "Pulizia cartelle vuote..."; ms_progress_end
    rmdir "$dst/$MS_TMP_NAME" 2>/dev/null
    rm -rf -- "${src:?}/$MS_TMP_NAME"
 
@@ -841,6 +912,63 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
    } >> "$rep"
    ms_log "migrate $src -> $dst: moved=$moved dups=$dups conflicts=$conflicts errors=$errors"
    [ "$errors" -eq 0 ] && [ "$conflicts" -eq 0 ]
+}
+
+# =============================================================================
+#  ROMs in mame folders that MiSTer does not read (e.g. the SD card after
+#  choosing a USB drive)
+# =============================================================================
+ms_unused_dirs() {  # existing mame folders with files, not used by MiSTer and not the destination
+   local d eff dest
+   eff=$(ms_effective_mame_dir); dest=$(ms_dest_dir)
+   while IFS= read -r d; do
+      [ -n "$eff" ] && ms_same_dir "$d" "$eff" && continue
+      [ -d "$dest" ] && ms_same_dir "$d" "$dest" && continue
+      [ "$(ms_count_files "$d")" -gt 0 ] || continue
+      echo "$d"
+   done < <(ms_all_mame_dirs)
+}
+
+ms_delete_unused() {  # dir mode(dups|all) ; writes MS_WORK/unused_report.txt
+   local dir="$1" mode="$2" eff rep f rel size total=0 i=0 del=0 kept=0 list=()
+   rep="$MS_WORK/unused_report.txt"
+   mkdir -p "$MS_WORK"; : > "$rep"
+   eff=$(ms_effective_mame_dir)
+   # safety: never touch the folder MiSTer uses or the chosen destination
+   if [ ! -d "$dir" ] || { [ -n "$eff" ] && ms_same_dir "$dir" "$eff"; } || { [ -d "$(ms_dest_dir)" ] && ms_same_dir "$dir" "$(ms_dest_dir)"; }; then
+      echo "Rifiutato: $dir e' la cartella usata da MiSTer o la destinazione scelta." >> "$rep"
+      return 1
+   fi
+   ms_progress 0 "Lettura cartella $dir..."
+   while IFS='|' read -r size f; do [ -n "$f" ] && list+=("$size|$f"); done < <(ms_list_sizes "$dir")
+   total=${#list[@]}
+   for f in "${list[@]}"; do
+      size="${f%%|*}"; f="${f#*|}"; rel="${f#"$dir"/}"
+      i=$(( i + 1 ))
+      ms_progress $(( i * 100 / total )) "File $i di $total: $rel\\neliminati $del - tenuti $kept"
+      if [ "$mode" = all ]; then
+         rm -f -- "$f" && del=$(( del + 1 ))
+         continue
+      fi
+      # dups: delete only when the active folder has an identical copy
+      if [ -n "$eff" ] && [ -f "$eff/$rel" ] && [ "$(ms_size "$eff/$rel")" = "$size" ] &&
+         [ "$(stat -c '%d:%i' -- "$f" 2>/dev/null)" != "$(stat -c '%d:%i' -- "$eff/$rel" 2>/dev/null)" ] &&
+         [ "$(ms_md5 "$f")" = "$(ms_md5 "$eff/$rel")" ]; then
+         rm -f -- "$f" && del=$(( del + 1 ))
+      else
+         kept=$(( kept + 1 ))
+         echo "TENUTO (non presente o diverso in ${eff:-cartella attiva}): $f" >> "$rep"
+      fi
+   done
+   find "$dir" -depth -type d 2>/dev/null | while IFS= read -r f; do rmdir -- "$f" 2>/dev/null; done
+   ms_progress 100 "Fatto"; ms_progress_end
+   {
+      echo
+      echo "Eliminati: $del   Tenuti: $kept"
+      if [ -d "$dir" ]; then echo "La cartella $dir contiene ancora file."; else echo "Cartella $dir rimossa."; fi
+   } >> "$rep"
+   ms_log "delete unused ($mode) $dir: deleted=$del kept=$kept"
+   return 0
 }
 
 # =============================================================================
@@ -864,6 +992,7 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
    fi
    zips="$MS_WORK/mra_zips.txt"
    : > "$zips"
+   ms_progress 2 "Lettura dei file .mra..."
    for d in "${dirs[@]}"; do
       [ -d "$d" ] || continue
       # "file<TAB>zip spec" for every rom/part with a zip attribute
@@ -881,7 +1010,11 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
    while IFS= read -r d; do
       ms_same_dir "$d" "$eff" || others+=("$d")
    done < <(ms_all_mame_dirs)
+   local lines line=0
+   lines=$(wc -l < "$zips" | tr -d ' ')
    while IFS=$'\t' read -r mra spec; do
+      line=$(( line + 1 ))
+      (( line % 25 == 0 )) && ms_progress $(( 10 + 90 * line / lines )) "Controllo ROM richieste dagli MRA ($line/$lines)\\n${mra##*/}"
       [ -n "$spec" ] || continue
       if [ -n "${ms_seen[$spec]:-}" ]; then
          [ "${ms_seen[$spec]}" = 0 ] && echo "MANCANTE: $spec   <- ${mra##*/}" >> "$rep"
@@ -916,6 +1049,7 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
       [ "$elsewhere" -gt 0 ] && echo "Usa 'Migra cartella games/mame' per portarle nella cartella usata da MiSTer."
       echo "Nota: alcune mancanti possono essere normali (giochi non forniti da Insert-Coin)."
    } >> "$rep"
+   ms_progress 100 "Fatto"; ms_progress_end
    MS_MRA_SUMMARY="MRA: $total ROM richieste, $missing mancanti ($elsewhere in altre cartelle)"
    ms_log "$MS_MRA_SUMMARY"
    [ "$missing" -eq 0 ]
@@ -1010,6 +1144,36 @@ ms_ui_menu() {  # title text tag item [tag item ...] -> chosen tag on stdout
 
 ms_pause() { echo; read -r -p "Premi INVIO per tornare al menu..." _; }
 
+ms_ui_yesno_no() {  # like ms_ui_yesno, but "No" is preselected
+   if ms_have_dialog; then dialog --defaultno --title "$1" --yesno "$2" 20 74
+   else ms_ui_yesno "$1" "$2"; fi
+}
+
+# Run a long job behind a progress window: message + bar 0..100%.
+# The job's normal output is kept in MS_WORK/last_run.txt.
+ms_run_gauge() {  # title command [args...] ; returns the command's status
+   local title="$1" out="$MS_WORK/last_run.txt" rc
+   shift
+   mkdir -p "$MS_WORK"; : > "$out"
+   if ms_have_dialog; then
+      ( MS_GAUGE=1; "$@" 5>&1 >> "$out" 2>&1 ) | dialog --title "$title" --gauge "Avvio..." 10 76 0
+      rc=${PIPESTATUS[0]}
+   else
+      clear 2>/dev/null
+      echo "== $title =="
+      "$@"; rc=$?
+   fi
+   return "$rc"
+}
+
+ms_show_output() {  # title : show the output of the last ms_run_gauge job
+   local f="$MS_WORK/last_run.txt"
+   ms_have_dialog || { ms_pause; return 0; }
+   [ -s "$f" ] || return 0
+   sed 's/\x1b\[[0-9;]*m//g' "$f" | tail -n 400 > "$f.view"
+   ms_ui_text "$1" "$f.view"
+}
+
 ms_onoff() { [ "$1" = 1 ] && echo "SI" || echo "NO"; }
 
 ms_device_line() {  # path -> "micro SD  exfat  libero 12.3 GB ..."
@@ -1075,8 +1239,7 @@ ms_menu_device() {
 
 ms_run_migrate() {
    local src="$1" dst="$2" rc eff
-   clear 2>/dev/null
-   ms_migrate "$src" "$dst"; rc=$?
+   ms_run_gauge "Migrazione in corso" ms_migrate "$src" "$dst"; rc=$?
    eff=$(ms_effective_mame_dir)
    if [ -d "$src" ] && [ -n "$eff" ] && ms_same_dir "$eff" "$src"; then
       local ren
@@ -1116,6 +1279,35 @@ ms_menu_migrate() {
       MS_CFG_TARGET="$p"
       ms_config_save || { MS_CFG_TARGET="$old"; ms_ui_msg "$MS_TITLE" "Errore nel salvataggio."; }
    fi
+}
+
+ms_menu_unused() {
+   local dirs=() args=() d dir act eff n
+   mapfile -t dirs < <(ms_unused_dirs)
+   eff=$(ms_mister_mame_dir)
+   if [ ${#dirs[@]} -eq 0 ]; then
+      ms_ui_msg "$MS_TITLE" "Non ci sono ROM in cartelle che MiSTer non usa.\nCartella usata da MiSTer: $eff"
+      return 0
+   fi
+   for d in "${dirs[@]}"; do
+      args+=("$d" "$(ms_count_files "$d") file, $(ms_human "$(ms_dir_bytes "$d")")")
+   done
+   dir=$(ms_ui_menu "ROM non usate da MiSTer" "MiSTer legge le ROM solo da: $eff\nQueste cartelle vengono ignorate:" "${args[@]}") || return 0
+   n=$(ms_count_files "$dir")
+   act=$(ms_ui_menu "ROM non usate: $dir" "$n file in $dir.\nCartella usata da MiSTer: $eff" \
+      m "Spostale nella cartella usata da MiSTer (consigliato)" \
+      d "Elimina solo quelle gia' presenti (identiche) in $eff" \
+      a "Elimina TUTTO il contenuto di $dir") || return 0
+   case "$act" in
+      m) ms_ui_yesno "$MS_TITLE" "Spostare $n file da\n  $dir\na\n  $eff ?\nQuelle gia' presenti e identiche vengono solo eliminate da $dir." || return 0
+         ms_run_migrate "$dir" "$eff" ;;
+      d) ms_ui_yesno "$MS_TITLE" "Eliminare da $dir le ROM che esistono gia' identiche (MD5) in $eff?\nLe altre vengono tenute." || return 0
+         ms_run_gauge "Eliminazione ROM non usate" ms_delete_unused "$dir" dups
+         ms_ui_text "Esito" "$MS_WORK/unused_report.txt" ;;
+      a) ms_ui_yesno_no "ATTENZIONE" "Eliminare DEFINITIVAMENTE tutti i $n file ($(ms_human "$(ms_dir_bytes "$dir")")) di\n  $dir ?\n\nLe ROM che non sono anche in $eff andranno perse e dovrai riscaricarle." || return 0
+         ms_run_gauge "Eliminazione ROM non usate" ms_delete_unused "$dir" all
+         ms_ui_text "Esito" "$MS_WORK/unused_report.txt" ;;
+   esac
 }
 
 ms_menu_settings() {
@@ -1161,37 +1353,39 @@ ms_main_menu() {
          3 "Verifica integrita' ROM presenti" \
          4 "Cerca ed elimina duplicati" \
          5 "Migra cartella games/mame su un'altra periferica" \
-         6 "Verifica file MRA" \
-         7 "Impostazioni" \
-         8 "Mostra registro" \
+         6 "ROM non usate da MiSTer (es. su SD): sposta o elimina" \
+         7 "Verifica file MRA" \
+         8 "Impostazioni" \
+         9 "Mostra registro" \
          0 "Esci") || break
       case "$c" in
          1) ms_menu_device ;;
-         2) clear 2>/dev/null; ms_download_all; ms_pause ;;
-         3) clear 2>/dev/null
-            if ! ms_verify_existing && [ -s "$MS_WORK/bad.lst" ]; then
+         2) ms_run_gauge "Download ROM MAME" ms_download_all
+            ms_show_output "Esito download" ;;
+         3) if ! ms_run_gauge "Verifica integrita' ROM" ms_verify_existing && [ -s "$MS_WORK/bad.lst" ]; then
                ms_ui_text "ROM da riscaricare" "$MS_WORK/bad.lst"
                if ms_ui_yesno "$MS_TITLE" "Riscaricare le $(wc -l < "$MS_WORK/bad.lst" | tr -d ' ') ROM non valide?\nIl file attuale viene sostituito solo se il nuovo e' corretto."; then
-                  clear 2>/dev/null; ms_redownload_bad; ms_pause
+                  ms_run_gauge "Nuovo download ROM non valide" ms_redownload_bad
+                  ms_show_output "Esito nuovo download"
                fi
             else
-               ms_pause
+               ms_show_output "Esito verifica"
             fi ;;
-         4) echo "Analisi duplicati in corso..."
-            if ms_dup_scan; then
+         4) if ms_run_gauge "Analisi duplicati in corso" ms_dup_scan; then
                ms_ui_text "Duplicati" "$MS_WORK/dup_report.txt"
                if ms_ui_yesno "$MS_TITLE" "Eliminare i $(wc -l < "$MS_WORK/dup_delete.lst" | tr -d ' ') file elencati?\n(Vengono tenute le copie nella cartella usata da MiSTer.)"; then
-                  ms_dup_delete; ms_pause
+                  ms_dup_delete > "$MS_WORK/last_run.txt" 2>&1
+                  ms_ui_msg "$MS_TITLE" "$(sed 's/\x1b\[[0-9;]*m//g' "$MS_WORK/last_run.txt")"
                fi
             else
                ms_ui_text "Duplicati" "$MS_WORK/dup_report.txt"
             fi ;;
          5) ms_menu_migrate ;;
-         6) echo "Analisi MRA in corso..."
-            ms_check_mra
+         6) ms_menu_unused ;;
+         7) ms_run_gauge "Verifica file MRA" ms_check_mra
             ms_ui_text "Verifica MRA" "$MS_WORK/mra_report.txt" ;;
-         7) ms_menu_settings ;;
-         8) if [ -f "$MS_LOG" ]; then tail -n 300 "$MS_LOG" > "$MS_WORK/log_tail.txt"; ms_ui_text "Registro" "$MS_WORK/log_tail.txt"
+         8) ms_menu_settings ;;
+         9) if [ -f "$MS_LOG" ]; then tail -n 300 "$MS_LOG" > "$MS_WORK/log_tail.txt"; ms_ui_text "Registro" "$MS_WORK/log_tail.txt"
             else ms_ui_msg "$MS_TITLE" "Registro vuoto."; fi ;;
          0) break ;;
       esac

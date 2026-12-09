@@ -76,8 +76,11 @@ Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
 | Verifica integrità | checks size + MD5 against archive.org metadata and tests every zip; bad files can be re-downloaded (the old file is kept until the new one is verified) |
 | Cerca ed elimina duplicati | removes empty files, wget leftovers (`x.zip.1`), identical case-variants and identical copies in mame folders MiSTer does not use; files that differ are only reported |
 | Migra cartella games/mame | moves a whole mame folder to another device: copy → read back → MD5 compare → delete original; conflicts are kept and reported |
+| ROM non usate da MiSTer | for mame folders MiSTer ignores (e.g. the SD after choosing USB): move them to the active folder, delete only the copies already present there, or delete everything (double confirmation, "No" preselected) |
 | Verifica file MRA | checks that every `zip="…"` of every `.mra` exists in the mame folder MiSTer really uses |
 | Impostazioni | saved immediately in `/media/fat/Scripts/#insertcoin/mame_storage.ini` |
+
+Long jobs (download, verify, duplicates, migration, MRA check) run behind a progress window with a 0–100% bar and the current file; the details are shown at the end.
 
 Every download goes to a temporary file on the destination drive, is checked
 (size, MD5, zip test, read back from the device after flushing the cache, up to
