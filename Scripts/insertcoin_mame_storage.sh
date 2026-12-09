@@ -37,7 +37,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.1.0"
+MS_VERSION="1.2.0"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -829,10 +829,167 @@ ms_dup_delete() {  # deletes what ms_dup_scan marked as safe
 # =============================================================================
 #  Migration of a whole mame folder (copy, verify, then delete the source)
 # =============================================================================
+# Index "zip<TAB>crc" of the ROM parts every .mra expects (MiSTer looks parts
+# up by CRC first, then by name: Main_MiSTer FileOpenZip/zip_search_by_crc).
+ms_mra_crc_index() {  # -> MS_WORK/mra_crc.idx
+   local py idx="$MS_WORK/mra_crc.idx"
+   py=$(ms_python); [ -n "$py" ] || return 1
+   ms_mra_files
+   "$py" -c '
+import re, sys
+attr = re.compile(r"([A-Za-z_]+)\s*=\s*(?:\"([^\"]*)\"|'"'"'([^'"'"']*)'"'"')")
+rom = re.compile(r"<rom\b([^>]*?)(/?)>", re.I)
+part = re.compile(r"<part\b([^>]*?)/?>", re.I)
+out = set()
+for path in open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines():
+    try:
+        txt = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        continue
+    for m in rom.finditer(txt):
+        a = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(m.group(1))}
+        if m.group(2) == "/":
+            continue
+        end = txt.find("</rom>", m.end())
+        body = txt[m.end(): end if end >= 0 else len(txt)]
+        for pm in part.finditer(body):
+            pa = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(pm.group(1))}
+            crc = pa.get("crc", "").strip().lower()
+            zips = pa.get("zip") or a.get("zip") or ""
+            if not crc or not zips:
+                continue
+            for z in zips.split("|"):
+                z = z.strip().rsplit("/", 1)[-1].lower()
+                if z:
+                    out.add(z + "\t" + crc.zfill(8))
+with open(sys.argv[2], "w") as f:
+    for line in sorted(out):
+        f.write(line + "\n")
+' "$MS_WORK/mra_files.lst" "$idx" 2>/dev/null || return 1
+   MS_MRA_IDX_OK=1
+}
+
+# For every <rom> block of every .mra: are the CRCs of all its parts found in
+# the zip(s) it names (in the folder MiSTer uses)? This is what MiSTer itself
+# needs: the md5="..." of an .mra is computed on the assembled ROM data, not on
+# the zip file, so the per-part CRCs are the check that can be done on a zip.
+ms_mra_crc_check() {  # mame_root -> MS_WORK/mra_crc_bad.txt ; prints "checked bad"
+   local py
+   py=$(ms_python); [ -n "$py" ] || { echo "0 0"; return 1; }
+   "$py" -c '
+import os, re, sys, zipfile
+attr = re.compile(r"([A-Za-z_]+)\s*=\s*(?:\"([^\"]*)\"|'"'"'([^'"'"']*)'"'"')")
+rom = re.compile(r"<rom\b([^>]*?)(/?)>", re.I)
+part = re.compile(r"<part\b([^>]*?)/?>", re.I)
+root = sys.argv[2]
+cache = {}
+def crcs(z):
+    if z not in cache:
+        p = root + z if z.startswith("/") else os.path.join(root, "mame", z)
+        try:
+            cache[z] = {"%08x" % (i.CRC & 0xffffffff) for i in zipfile.ZipFile(p).infolist()}
+        except FileNotFoundError:
+            cache[z] = None
+        except Exception:
+            cache[z] = set()
+    return cache[z]
+checked = bad = 0
+out = open(sys.argv[3], "w")
+for path in open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines():
+    try:
+        txt = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        continue
+    for m in rom.finditer(txt):
+        if m.group(2) == "/":
+            continue
+        a = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(m.group(1))}
+        end = txt.find("</rom>", m.end())
+        body = txt[m.end(): end if end >= 0 else len(txt)]
+        need = {}
+        for pm in part.finditer(body):
+            pa = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(pm.group(1))}
+            c = pa.get("crc", "").strip().lower()
+            z = pa.get("zip") or a.get("zip") or ""
+            if c and z:
+                need.setdefault(z, set()).add(c.zfill(8))
+        for spec, want in need.items():
+            have, exists = set(), False
+            for z in [x.strip() for x in spec.split("|") if x.strip()]:
+                h = crcs(z)
+                if h is not None:
+                    exists = True
+                    have |= h
+            if not exists:
+                continue          # missing zip: already reported by the existence check
+            checked += 1
+            miss = want - have
+            if miss:
+                bad += 1
+                out.write("%s\t%s\t%d/%d\n" % (os.path.basename(path), spec, len(want) - len(miss), len(want)))
+out.close()
+print(checked, bad)
+' "$MS_WORK/mra_files.lst" "$1" "$MS_WORK/mra_crc_bad.txt" 2>/dev/null || { echo "0 0"; return 1; }
+}
+
+ms_mra_score() {  # zipname file -> "matched/expected" CRCs the .mra files ask for in that zip
+   local py
+   py=$(ms_python); [ -n "$py" ] && [ -s "$MS_WORK/mra_crc.idx" ] || { echo "0/0"; return 0; }
+   "$py" -c '
+import sys, zipfile
+name = sys.argv[1].lower()
+want = set()
+for line in open(sys.argv[3]):
+    z, _, c = line.rstrip("\n").partition("\t")
+    if z == name:
+        want.add(c)
+try:
+    have = {"%08x" % (i.CRC & 0xffffffff) for i in zipfile.ZipFile(sys.argv[2]).infolist()}
+except Exception:
+    print("-1/%d" % len(want)); sys.exit(0)
+print("%d/%d" % (len(want & have), len(want)))
+' "$1" "$2" "$MS_WORK/mra_crc.idx" 2>/dev/null || echo "0/0"
+}
+
+# Decide which of two different copies of the same ROM to keep.
+# Order: zip readable > MD5 of archive.org > CRCs asked by the .mra files >
+# bigger file > the one already in the destination. Sets MS_PICK (src|dst)
+# and MS_PICK_WHY.
+ms_pick_better() {  # src_file dst_file
+   local s="$1" d="$2" name="${1##*/}" zs zd want ms md ss sd ssz dsz
+   zs=0; zd=0
+   ms_zip_ok "$s" && zs=1
+   ms_zip_ok "$d" && zd=1
+   if [ "$zs" != "$zd" ]; then
+      if [ "$zs" = 1 ]; then MS_PICK=src; else MS_PICK=dst; fi
+      MS_PICK_WHY="l'altra copia e' uno zip danneggiato"; return 0
+   fi
+   want="${MS_META_MD5[$name]:-}"
+   if [ -n "$want" ]; then
+      ms=$(ms_md5 "$s"); md=$(ms_md5 "$d")
+      if [ "$ms" = "$want" ] && [ "$md" != "$want" ]; then MS_PICK=src; MS_PICK_WHY="MD5 uguale a quello di Insert-Coin (archive.org)"; return 0; fi
+      if [ "$md" = "$want" ] && [ "$ms" != "$want" ]; then MS_PICK=dst; MS_PICK_WHY="MD5 uguale a quello di Insert-Coin (archive.org)"; return 0; fi
+   fi
+   if [ "${MS_MRA_IDX_OK:-0}" = 1 ]; then
+      ss=$(ms_mra_score "$name" "$s"); sd=$(ms_mra_score "$name" "$d")
+      if [ "${ss#*/}" != 0 ] && [ "${ss%/*}" != "${sd%/*}" ]; then
+         if [ "${ss%/*}" -gt "${sd%/*}" ]; then MS_PICK=src; else MS_PICK=dst; fi
+         MS_PICK_WHY="CRC richiesti dagli MRA: $ss contro $sd"; return 0
+      fi
+   fi
+   ssz=$(ms_size "$s"); dsz=$(ms_size "$d")
+   if [ "$ssz" -gt "$dsz" ]; then MS_PICK=src; MS_PICK_WHY="piu' grande ($(ms_human "$ssz") contro $(ms_human "$dsz"))"; return 0; fi
+   if [ "$dsz" -gt "$ssz" ]; then MS_PICK=dst; MS_PICK_WHY="piu' grande ($(ms_human "$dsz") contro $(ms_human "$ssz"))"; return 0; fi
+   MS_PICK=dst; MS_PICK_WHY="stessa dimensione e nessun riferimento: tenuta quella gia' presente"
+   return 0
+}
+
 ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
    local src="$1" dst="$2" f rel tmp need=0 free moved=0 dups=0 conflicts=0 errors=0 rep
+   local replaced=0 discard="$MS_WORK/migrate_discarded.lst" dname
    rep="$MS_WORK/migrate_report.txt"
-   mkdir -p "$MS_WORK"; : > "$rep"
+   mkdir -p "$MS_WORK"; : > "$rep"; : > "$discard"
+   MS_MRA_IDX_OK=0
    if [ ! -d "$src" ]; then echo "Sorgente $src inesistente" | tee -a "$rep"; return 1; fi
    local rsrc rdst
    rsrc=$(ms_realpath "$src")
@@ -853,7 +1010,8 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
       [ -n "$f" ] || continue
       total=$(( total + 1 ))
       rel="${f#"$src"/}"
-      if [ ! -e "$dst/$rel" ]; then need=$(( need + size )); count=$(( count + 1 )); fi
+      if [ ! -e "$dst/$rel" ]; then need=$(( need + size )); count=$(( count + 1 ))
+      else need=$(( need + size )); fi      # a better copy may replace the existing one
    done < <(find "$src" -path "$src/$MS_TMP_NAME" -prune -o -type f -exec stat -c '%s|%n' {} + 2>/dev/null)
    free=$(ms_free_bytes "$dst")
    if [ -n "$free" ] && [ "$need" -gt "$free" ]; then
@@ -862,8 +1020,10 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
    fi
    ms_say "$MS_C_BLUE" "Migrazione $src -> $dst: $total file, $count da copiare ($(ms_human "$need"))"
    echo "Ogni file viene copiato, riletto e confrontato: con molti GB puo' richiedere decine di minuti."
-   local i=0
+   local i=0 idx_built=0
    mkdir -p "$dst/$MS_TMP_NAME" || return 1
+   ms_meta_load >/dev/null 2>&1
+   dname="$(ms_device_name "$(ms_device_of "$src")") ($src)"
 
    while IFS= read -r -d '' f; do
       rel="${f#"$src"/}"
@@ -873,13 +1033,39 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
          if [ "$(ms_size "$f")" = "$(ms_size "$dst/$rel")" ] && [ "$(ms_md5 "$f")" = "$(ms_md5 "$dst/$rel")" ]; then
             rm -f -- "$f"; dups=$(( dups + 1 ))
             ms_log "migrate: $rel already in destination, source copy removed"
+            continue
+         fi
+         # two different copies: keep the better one in the destination, the
+         # other one stays (or ends up) in the source folder as "discarded"
+         conflicts=$(( conflicts + 1 ))
+         if [ "$idx_built" = 0 ]; then
+            idx_built=1
+            ms_progress $(( i * 100 / total )) "Copie diverse trovate: lettura dei CRC richiesti dagli MRA..."
+            ms_mra_crc_index
+         fi
+         ms_progress $(( i * 100 / total )) "File $i di $total: confronto $rel\\nspostati $moved - gia' presenti $dups - copie diverse $conflicts - errori $errors"
+         case "$rel" in
+            */*) MS_PICK=dst; MS_PICK_WHY="file in sottocartella: tenuta quella gia' presente" ;;
+            *)   ms_pick_better "$f" "$dst/$rel" ;;
+         esac
+         if [ "$MS_PICK" = dst ]; then
+            printf '%s\t%s\n' "$f" "scartata, in $dst tenuta quella migliore: $MS_PICK_WHY" >> "$discard"
+            echo "SCARTATA: $f ($MS_PICK_WHY)" >> "$rep"
+            continue
+         fi
+         # the source copy is better: swap the two files, verifying each copy
+         printf '[%d/%d] %s (sostituisce la copia peggiore) ... ' "$i" "$total" "$rel"
+         if ms_swap_copies "$f" "$dst/$rel"; then
+            replaced=$(( replaced + 1 )); echo "OK"
+            printf '%s\t%s\n' "$f" "scartata (era in $dst), sostituita da quella migliore: $MS_PICK_WHY" >> "$discard"
+            echo "SOSTITUITA: $dst/$rel con la copia di $src ($MS_PICK_WHY)" >> "$rep"
          else
-            conflicts=$(( conflicts + 1 ))
-            echo "CONFLITTO (tenuti entrambi): $f <> $dst/$rel" >> "$rep"
+            errors=$(( errors + 1 )); echo "ERRORE (file lasciati come prima)"
+            echo "ERRORE sostituzione: $dst/$rel" >> "$rep"
          fi
          continue
       fi
-      ms_progress $(( i * 100 / total )) "File $i di $total: $rel\\nspostati $moved - gia' presenti $dups - conflitti $conflicts - errori $errors"
+      ms_progress $(( i * 100 / total )) "File $i di $total: $rel\\nspostati $moved - gia' presenti $dups - copie diverse $conflicts - errori $errors"
       printf '[%d/%d] %s ... ' "$i" "$total" "$rel"
       mkdir -p "$(dirname "$dst/$rel")" || { errors=$(( errors + 1 )); echo "ERRORE"; continue; }
       tmp="$dst/$MS_TMP_NAME/migrate.part"
@@ -905,13 +1091,62 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
    find "$src" -depth -type d 2>/dev/null | while IFS= read -r f; do rmdir -- "$f" 2>/dev/null; done
    {
       echo "Spostati e verificati: $moved"
-      echo "Gia' presenti (copia sorgente eliminata): $dups"
-      echo "Conflitti: $conflicts"
+      echo "Gia' presenti identiche (copia sorgente eliminata): $dups"
+      echo "Copie diverse: $conflicts (sostituite con quella migliore: $replaced)"
+      echo "Duplicati scartati rimasti in $dname: $(wc -l < "$discard" | tr -d ' ')"
       echo "Errori: $errors"
       if [ -d "$src" ]; then echo "La cartella $src contiene ancora file."; else echo "Cartella $src rimossa (vuota)."; fi
    } >> "$rep"
-   ms_log "migrate $src -> $dst: moved=$moved dups=$dups conflicts=$conflicts errors=$errors"
-   [ "$errors" -eq 0 ] && [ "$conflicts" -eq 0 ]
+   ms_log "migrate $src -> $dst: moved=$moved dups=$dups different=$conflicts replaced=$replaced errors=$errors"
+   [ "$errors" -eq 0 ]
+}
+
+ms_device_of() {  # path -> device root (MS_BASE or MS_MEDIA/usbN, network...)
+   case "$1" in
+      "$MS_MEDIA"/usb[0-9]*) local r="${1#"$MS_MEDIA"/}"; echo "$MS_MEDIA/${r%%/*}" ;;
+      *) echo "$MS_BASE" ;;
+   esac
+}
+
+# The source copy is better than the destination one: put the source copy in
+# the destination and the old destination copy in the source folder, so it
+# can be kept or deleted at the end. Every copy is verified with MD5.
+ms_swap_copies() {  # src_file dst_file
+   local s="$1" d="$2" name="${1##*/}" sd dd new old back ms md
+   sd="${s%/*}/$MS_TMP_NAME"; dd="${d%/*}/$MS_TMP_NAME"
+   mkdir -p "$sd" "$dd/old" || return 1
+   new="$dd/swap_new.part"; old="$dd/old/$name"; back="$sd/swap_back.part"
+   ms=$(ms_md5 "$s"); md=$(ms_md5 "$d")
+   cp -- "$s" "$new" 2>/dev/null || { rm -f -- "$new"; return 1; }
+   ms_drop_cache
+   [ "$(ms_md5 "$new")" = "$ms" ] || { rm -f -- "$new"; return 1; }
+   mv -f -- "$d" "$old" || { rm -f -- "$new"; return 1; }       # same filesystem: rename
+   if ! mv -f -- "$new" "$d"; then mv -f -- "$old" "$d"; rm -f -- "$new"; return 1; fi
+   sync
+   # old destination copy -> source folder (replaces the source copy, now in $d)
+   if cp -- "$old" "$back" 2>/dev/null && ms_drop_cache && [ "$(ms_md5 "$back")" = "$md" ] && mv -f -- "$back" "$s"; then
+      rm -f -- "$old"
+   else
+      # could not bring it back: keep it next to the destination, never lose it
+      rm -f -- "$back"
+      mv -f -- "$old" "${d%/*}/$MS_TMP_NAME/kept_$name" 2>/dev/null
+      ms_log "swap: old copy of $name kept in ${d%/*}/$MS_TMP_NAME/kept_$name"
+   fi
+   rmdir "$dd/old" "$dd" "$sd" 2>/dev/null
+   sync
+   return 0
+}
+
+ms_delete_discarded() {  # deletes the files listed by the last migration
+   local f why n=0
+   [ -s "$MS_WORK/migrate_discarded.lst" ] || return 0
+   while IFS=$'\t' read -r f why; do
+      [ -n "$f" ] && [ -f "$f" ] || continue
+      rm -f -- "$f" && { n=$(( n + 1 )); ms_log "deleted discarded duplicate: $f ($why)"; }
+      rmdir -- "${f%/*}" 2>/dev/null
+   done < "$MS_WORK/migrate_discarded.lst"
+   : > "$MS_WORK/migrate_discarded.lst"
+   echo "$n"
 }
 
 # =============================================================================
@@ -974,6 +1209,47 @@ ms_delete_unused() {  # dir mode(dups|all) ; writes MS_WORK/unused_report.txt
 # =============================================================================
 #  MRA check: every zip="..." must exist in the folder MiSTer uses
 # =============================================================================
+ms_mra_dirs() {  # _Arcade folders to analyse, one per line
+   local d dirs=()
+   if [ -n "$MS_ARCADE_DIRS" ]; then
+      read -r -a dirs <<< "$MS_ARCADE_DIRS"
+   else
+      dirs=("$MS_BASE/_Arcade")
+      while IFS= read -r d; do [ -d "$d/_Arcade" ] && dirs+=("$d/_Arcade"); done < <(ms_list_usb)
+   fi
+   printf '%s\n' "${dirs[@]}"
+}
+
+# Every .mra to analyse, unique by real path, written to MS_WORK/mra_files.lst.
+# Real files are always taken. Symbolic links (Insert-Coin builds its menus
+# with them) are taken only when they point to an existing .mra; dead links
+# and links to folders are not followed and are listed in mra_deadlinks.txt.
+ms_mra_files() {
+   local d f t lst="$MS_WORK/mra_files.lst" dead="$MS_WORK/mra_deadlinks.txt"
+   mkdir -p "$MS_WORK"; : > "$lst"; : > "$dead"
+   local -A seen=()
+   while IFS= read -r d; do
+      [ -d "$d" ] || continue
+      while IFS= read -r -d '' f; do
+         t=$(ms_realpath "$f")
+         [ -n "${seen[$t]:-}" ] && continue
+         seen[$t]=1; echo "$f" >> "$lst"
+      done < <(find "$d" -type f -iname '*.mra' -print0 2>/dev/null)
+      while IFS= read -r -d '' f; do
+         if [ ! -e "$f" ]; then
+            echo "$f -> $(readlink -- "$f" 2>/dev/null)" >> "$dead"
+            continue
+         fi
+         [ -f "$f" ] || continue                       # link to a folder: not followed
+         case "${f,,}" in *.mra) ;; *) continue ;; esac
+         t=$(ms_realpath "$f")
+         [ -n "${seen[$t]:-}" ] && continue
+         seen[$t]=1; echo "$f" >> "$lst"
+      done < <(find "$d" -type l -print0 2>/dev/null)
+   done < <(ms_mra_dirs)
+   ms_log "mra files: $(wc -l < "$lst" | tr -d ' '), dead links: $(wc -l < "$dead" | tr -d ' ')"
+}
+
 ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
    local eff root dirs=() d rep zips mra spec alt found missing=0 total=0 elsewhere=0 z cand
    rep="$MS_WORK/mra_report.txt"
@@ -984,25 +1260,26 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
       return 1
    fi
    root="${eff%/*}"
-   if [ -n "$MS_ARCADE_DIRS" ]; then
-      read -r -a dirs <<< "$MS_ARCADE_DIRS"
-   else
-      dirs=("$MS_BASE/_Arcade")
-      while IFS= read -r d; do [ -d "$d/_Arcade" ] && dirs+=("$d/_Arcade"); done < <(ms_list_usb)
-   fi
+   mapfile -t dirs < <(ms_mra_dirs)
    zips="$MS_WORK/mra_zips.txt"
    : > "$zips"
-   ms_progress 2 "Lettura dei file .mra..."
-   for d in "${dirs[@]}"; do
-      [ -d "$d" ] || continue
-      # "file<TAB>zip spec" for every rom/part with a zip attribute
-      find "$d" -type f -iname '*.mra' -exec grep -HoE "(^|[[:space:]])zip=(\"[^\"]*\"|'[^']*')" {} + 2>/dev/null |
+   ms_progress 1 "Ricerca dei file .mra (i collegamenti morti vengono saltati)..."
+   ms_mra_files
+   ms_progress 5 "Lettura dei file .mra..."
+   local chunk=() nmra ndead
+   nmra=$(wc -l < "$MS_WORK/mra_files.lst" | tr -d ' ')
+   ndead=$(wc -l < "$MS_WORK/mra_deadlinks.txt" | tr -d ' ')
+   # "file<TAB>zip spec" for every rom/part with a zip attribute (200 files per grep)
+   while mapfile -t -n 200 chunk && [ ${#chunk[@]} -gt 0 ]; do
+      grep -HoE "(^|[[:space:]])zip=(\"[^\"]*\"|'[^']*')" -- "${chunk[@]}" /dev/null 2>/dev/null |
          sed -E "s/^(.*\.[mM][rR][aA]):[[:space:]]*zip=[\"'](.*)[\"']$/\1\t\2/" >> "$zips"
-   done
+   done < "$MS_WORK/mra_files.lst"
    {
       echo "Verifica MRA"
       echo "Cartella ROM usata da MiSTer: $eff"
       echo "Cartelle MRA analizzate: ${dirs[*]}"
+      echo "File .mra analizzati: $nmra (anche tramite collegamenti validi, senza doppioni)"
+      echo "Collegamenti morti saltati: $ndead"
       echo
    } >> "$rep"
    declare -A ms_seen=()
@@ -1043,14 +1320,31 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
          done
       fi
    done < "$zips"
+   local crcres=""
+   ms_progress 95 "Controllo dei CRC dentro gli zip..."
+   [ "$MS_CFG_VERIFY_ZIP" = 1 ] && crcres=$(ms_mra_crc_check "$root")
    {
       echo
       echo "ROM richieste dagli MRA: $total, mancanti: $missing (di cui $elsewhere presenti in un'altra cartella mame)."
       [ "$elsewhere" -gt 0 ] && echo "Usa 'Migra cartella games/mame' per portarle nella cartella usata da MiSTer."
       echo "Nota: alcune mancanti possono essere normali (giochi non forniti da Insert-Coin)."
+      if [ "${crcres:-}" ]; then
+         echo
+         echo "Controllo CRC (le parti richieste da ogni .mra sono dentro lo zip?): ${crcres% *} controllati, ${crcres#* } con CRC diversi."
+         if [ "${crcres#* }" != 0 ]; then
+            echo "Questi zip esistono ma sono una versione diversa da quella che l'MRA si aspetta:"
+            head -n 300 "$MS_WORK/mra_crc_bad.txt" | awk -F'\t' '{print "  " $2 "  CRC trovati " $3 "   <- " $1}'
+         fi
+      fi
+      if [ "$ndead" -gt 0 ]; then
+         echo
+         echo "Collegamenti morti (saltati, puntano a file o cartelle che non esistono):"
+         head -n 300 "$MS_WORK/mra_deadlinks.txt" | sed 's/^/  /'
+         [ "$ndead" -gt 300 ] && echo "  ... e altri $(( ndead - 300 )) (elenco completo: $MS_WORK/mra_deadlinks.txt)"
+      fi
    } >> "$rep"
    ms_progress 100 "Fatto"; ms_progress_end
-   MS_MRA_SUMMARY="MRA: $total ROM richieste, $missing mancanti ($elsewhere in altre cartelle)"
+   MS_MRA_SUMMARY="MRA: $total ROM richieste, $missing mancanti ($elsewhere in altre cartelle), CRC diversi: ${crcres#* }"
    ms_log "$MS_MRA_SUMMARY"
    [ "$missing" -eq 0 ]
 }
@@ -1238,8 +1532,21 @@ ms_menu_device() {
 }
 
 ms_run_migrate() {
-   local src="$1" dst="$2" rc eff
+   local src="$1" dst="$2" rc eff f
    ms_run_gauge "Migrazione in corso" ms_migrate "$src" "$dst"; rc=$?
+   if [ -s "$MS_WORK/migrate_discarded.lst" ]; then
+      local nd dev
+      nd=$(wc -l < "$MS_WORK/migrate_discarded.lst" | tr -d ' ')
+      dev="$(ms_device_name "$(ms_device_of "$src")")"
+      awk -F'\t' '{print $1; print "    " $2}' "$MS_WORK/migrate_discarded.lst" > "$MS_WORK/migrate_discarded.view"
+      ms_ui_text "Duplicati scartati rimasti in $dev ($src)" "$MS_WORK/migrate_discarded.view"
+      if ms_ui_yesno "$MS_TITLE" "Ci sono $nd duplicati scartati in $dev ($src):\ncopie peggiori (zip rovinato, MD5 o CRC diversi da quelli attesi, oppure piu' piccole) di ROM gia' presenti in $dst.\n\nEliminarli?\n  Si = vengono eliminati\n  No = restano in $src"; then
+         echo "Duplicati scartati eliminati: $(ms_delete_discarded)" >> "$MS_WORK/migrate_report.txt"
+         find "$src" -depth -type d 2>/dev/null | while IFS= read -r f; do rmdir -- "$f" 2>/dev/null; done
+      else
+         echo "Duplicati scartati mantenuti in $src." >> "$MS_WORK/migrate_report.txt"
+      fi
+   fi
    eff=$(ms_effective_mame_dir)
    if [ -d "$src" ] && [ -n "$eff" ] && ms_same_dir "$eff" "$src"; then
       local ren
