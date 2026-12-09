@@ -323,12 +323,8 @@ ms_count_files() {
    find "$1" -path "$1/$MS_TMP_NAME" -prune -o -type f -print 2>/dev/null | wc -l | tr -d ' '
 }
 
-ms_dir_bytes() {
-   local total=0 f
-   while IFS= read -r -d '' f; do
-      total=$(( total + $(ms_size "$f") ))
-   done < <(find "$1" -path "$1/$MS_TMP_NAME" -prune -o -type f -print0 2>/dev/null)
-   echo "$total"
+ms_dir_bytes() {  # approximate size of a folder (du is fast even with thousands of files)
+   du -sk -- "$1" 2>/dev/null | awk '{printf "%.0f", $1 * 1024} END {if (NR == 0) print 0}'
 }
 
 ms_write_test() {  # write, flush, re-read from the device and compare
@@ -781,20 +777,28 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
    if ! ms_write_test "$dst"; then echo "Test di scrittura/lettura fallito su $dst" | tee -a "$rep"; return 1; fi
    ms_restore_backups "$src"
 
-   while IFS= read -r -d '' f; do
+   echo "Analisi di $src in corso (calcolo spazio necessario)..."
+   local size total=0 count=0
+   # one stat call for all files instead of one process per file (slow on MiSTer)
+   while IFS='|' read -r size f; do
+      [ -n "$f" ] || continue
+      total=$(( total + 1 ))
       rel="${f#"$src"/}"
-      [ -e "$dst/$rel" ] || need=$(( need + $(ms_size "$f") ))
-   done < <(find "$src" -path "$src/$MS_TMP_NAME" -prune -o -type f -print0 2>/dev/null)
+      if [ ! -e "$dst/$rel" ]; then need=$(( need + size )); count=$(( count + 1 )); fi
+   done < <(find "$src" -path "$src/$MS_TMP_NAME" -prune -o -type f -exec stat -c '%s|%n' {} + 2>/dev/null)
    free=$(ms_free_bytes "$dst")
    if [ -n "$free" ] && [ "$need" -gt "$free" ]; then
       echo "Spazio insufficiente su $dst: servono $(ms_human "$need"), liberi $(ms_human "$free")." | tee -a "$rep"
       return 1
    fi
-   ms_say "$MS_C_BLUE" "Migrazione $src -> $dst ($(ms_human "$need") da copiare)"
+   ms_say "$MS_C_BLUE" "Migrazione $src -> $dst: $total file, $count da copiare ($(ms_human "$need"))"
+   echo "Ogni file viene copiato, riletto e confrontato: con molti GB puo' richiedere decine di minuti."
+   local i=0
    mkdir -p "$dst/$MS_TMP_NAME" || return 1
 
    while IFS= read -r -d '' f; do
       rel="${f#"$src"/}"
+      i=$(( i + 1 ))
       if [ ! -s "$f" ]; then rm -f -- "$f"; continue; fi
       if [ -e "$dst/$rel" ]; then
          if [ "$(ms_size "$f")" = "$(ms_size "$dst/$rel")" ] && [ "$(ms_md5 "$f")" = "$(ms_md5 "$dst/$rel")" ]; then
@@ -806,7 +810,7 @@ ms_migrate() {  # src_dir dst_dir ; writes MS_WORK/migrate_report.txt
          fi
          continue
       fi
-      printf '%s ... ' "$rel"
+      printf '[%d/%d] %s ... ' "$i" "$total" "$rel"
       mkdir -p "$(dirname "$dst/$rel")" || { errors=$(( errors + 1 )); echo "ERRORE"; continue; }
       tmp="$dst/$MS_TMP_NAME/migrate.part"
       if cp -- "$f" "$tmp" 2>/dev/null; then
@@ -1088,6 +1092,8 @@ ms_run_migrate() {
 
 ms_menu_migrate() {
    local args=() d src dst p
+   clear 2>/dev/null
+   echo "Ricerca delle cartelle mame in corso..."
    while IFS= read -r d; do
       args+=("$d" "$(ms_count_files "$d") file, $(ms_human "$(ms_dir_bytes "$d")")")
    done < <(ms_all_mame_dirs)
