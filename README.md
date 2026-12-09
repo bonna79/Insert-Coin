@@ -63,3 +63,42 @@ therefore, if you have to bypass the GUI, use update_all_insertcoin_legacy.sh in
 - VsNES arcade version of NES games
 - Various MRAs for other arcade games
 
+
+### MAME ROMs on micro SD or USB (`insertcoin_mame_storage.sh`)
+
+Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
+`/media/fat/Scripts/insertcoin_mame_storage.sh`). Menu (Italian):
+
+| Voce | What it does |
+|---|---|
+| Scegli destinazione | micro SD (`/media/fat`, default) or a mounted USB drive `/media/usb0` … `/media/usb5`; ROMs go to `<device>/games/mame` |
+| Scarica / aggiorna ROM MAME | downloads **only** the Insert-Coin MAME ROMs (list taken from `update/mame.sh` + `update/mame_cv1k.sh`) |
+| Verifica integrità | checks size + MD5 against archive.org metadata and tests every zip; bad files can be re-downloaded (the old file is kept until the new one is verified) |
+| Cerca ed elimina duplicati | removes empty files, wget leftovers (`x.zip.1`), identical case-variants and identical copies in mame folders MiSTer does not use; files that differ are only reported |
+| Migra cartella games/mame | moves a whole mame folder to another device: copy → read back → MD5 compare → delete original; conflicts are kept and reported |
+| Verifica file MRA | checks that every `zip="…"` of every `.mra` exists in the mame folder MiSTer really uses |
+| Impostazioni | saved immediately in `/media/fat/Scripts/#insertcoin/mame_storage.ini` |
+
+Every download goes to a temporary file on the destination drive, is checked
+(size, MD5, zip test, read back from the device after flushing the cache, up to
+N retries) and only then renamed to its final name, so a half-written ROM never
+appears in `games/mame`.
+
+**How .mra files find the ROMs.** An `.mra` only contains zip names, no path.
+MiSTer (Main_MiSTer `findPrefixDir`) uses **one** mame folder: the first that
+exists among `/media/usb0..5/mame`, `/media/usb0..5/games/mame`,
+`/media/network/...`, `/media/fat/cifs/...`, `/media/fat/mame`,
+`/media/fat/games/mame`. So all ROMs must live in that folder: the script shows
+which folder is active, warns when another folder takes priority, and offers to
+migrate. No `.mra` has to be edited.
+
+When the script is installed, `update_all_insertcoin` (`update/mame.sh`,
+`update/mame_cv1k.sh`) downloads to the same destination with the same checks
+(can be turned off in *Impostazioni*). If the chosen USB drive is not plugged
+in, the MAME download is skipped instead of filling the SD card. The other
+scripts that touched `/media/fat/games/mame` directly (`neogeo.sh`, `pre.sh`,
+`res.sh`, `install_res.sh`, `install_local.sh`, `suppr_mame_roms.sh`) now use
+the folder MiSTer really reads.
+
+Command line: `--download`, `--verify`, `--duplicates [--yes]`, `--check-mra`,
+`--print-mame-dir`, `--print-dest`, `--status`, `--help`.

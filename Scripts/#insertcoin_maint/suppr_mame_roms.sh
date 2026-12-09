@@ -20,7 +20,10 @@ NC='\033[0m' # No Color
 CHECK="*"
 TAB="  "
 
+
+# mame folder really used by MiSTer (micro SD or USB, see insertcoin_mame_storage.sh)
+MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
 echo "   Suppress mame rom folder content, excluding jtbeta and coinopkey"
-find /media/fat/games/mame -maxdepth 1 -type f -name "*.zip" ! -name "jtbeta.zip" ! -name "coinopkey.zip" -delete
+find "$MAME_DIR" -maxdepth 1 -type f -name "*.zip" ! -name "jtbeta.zip" ! -name "coinopkey.zip" -delete
 echo -e "   ${GREEN}${CHECK}${NC} Completed"
 

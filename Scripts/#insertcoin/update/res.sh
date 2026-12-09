@@ -14,6 +14,8 @@ des_arcade=$SD/_Arcade
 des_core=$des_arcade/cores
 des_alt=$des_arcade/_alternatives
 des_config=$SD/config
+# mame folder really used by MiSTer (micro SD or USB, see insertcoin_mame_storage.sh)
+MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
 
 # Création préalable des dossiers (évite les collisions entre unzip parallèles)
 mkdir -p "$temp" "$res" "$res/_Arcade/cores" "$res/_Arcade/_alternatives" "$res/config"
@@ -2235,7 +2237,7 @@ function process {
             delmra "Fix-It Felix Jr..mra"
             delrbf "fifelix.rbf"
             delalt "_Fix-It Felix Jr."
-            local rom="/media/fat/games/mame/felixjr.zip"
+            local rom="$MAME_DIR/felixjr.zip"
             if [ -f "$rom" ] && [ "$(crc32zip "$rom")" != "B85EFD1F" ]; then
                rm -f "$rom"
             fi

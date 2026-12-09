@@ -1,7 +1,9 @@
 #!/bin/bash
 
 function macross {
-COINOPKEY="/media/fat/games/mame/coinopkey.zip"
+# mame folder really used by MiSTer (micro SD or USB, see insertcoin_mame_storage.sh)
+MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
+COINOPKEY="$MAME_DIR/coinopkey.zip"
 
 if [ ! -f $COINOPKEY ]; then
    find /media/fat/_Arcade/ -maxdepth 1 -type f -name "Super Dimension Fortress Macross*" -delete

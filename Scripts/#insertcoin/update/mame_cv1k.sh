@@ -52,6 +52,23 @@ function dl {
    fi
 }
 
+# --- Insert-Coin MAME storage manager (optional) -----------------------------
+# When /media/fat/Scripts/insertcoin_mame_storage.sh is installed, ROMs go to
+# the destination chosen in its menu (micro SD or USB) and every download is
+# verified (size/MD5, zip test, read-back). Without it nothing changes.
+MS_SCRIPT="/media/fat/Scripts/insertcoin_mame_storage.sh"
+if [ -f "$MS_SCRIPT" ]; then
+   # shellcheck source=/dev/null
+   MS_LIB_ONLY=1 source "$MS_SCRIPT"
+   ms_insertcoin_prepare
+   case $? in
+      0) des_games="$MS_DEST"
+         function dl { ms_insertcoin_dl "$1"; } ;;
+      2) des_games="$MS_DEST (non disponibile)"
+         function dl { :; } ;;   # chosen device not available: skip, never fall back to SD
+   esac
+fi
+
 echo "Updating CV1K mame folder $des_games"
 
 dl "akatana.zip"
