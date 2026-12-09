@@ -37,7 +37,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.2.0"
+MS_VERSION="1.3.0"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -829,108 +829,196 @@ ms_dup_delete() {  # deletes what ms_dup_scan marked as safe
 # =============================================================================
 #  Migration of a whole mame folder (copy, verify, then delete the source)
 # =============================================================================
-# Index "zip<TAB>crc" of the ROM parts every .mra expects (MiSTer looks parts
-# up by CRC first, then by name: Main_MiSTer FileOpenZip/zip_search_by_crc).
-ms_mra_crc_index() {  # -> MS_WORK/mra_crc.idx
-   local py idx="$MS_WORK/mra_crc.idx"
-   py=$(ms_python); [ -n "$py" ] || return 1
-   ms_mra_files
-   "$py" -c '
-import re, sys
-attr = re.compile(r"([A-Za-z_]+)\s*=\s*(?:\"([^\"]*)\"|'"'"'([^'"'"']*)'"'"')")
-rom = re.compile(r"<rom\b([^>]*?)(/?)>", re.I)
-part = re.compile(r"<part\b([^>]*?)/?>", re.I)
-out = set()
-for path in open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines():
-    try:
-        txt = open(path, encoding="utf-8", errors="replace").read()
-    except OSError:
-        continue
-    for m in rom.finditer(txt):
-        a = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(m.group(1))}
-        if m.group(2) == "/":
-            continue
-        end = txt.find("</rom>", m.end())
-        body = txt[m.end(): end if end >= 0 else len(txt)]
-        for pm in part.finditer(body):
-            pa = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(pm.group(1))}
-            crc = pa.get("crc", "").strip().lower()
-            zips = pa.get("zip") or a.get("zip") or ""
-            if not crc or not zips:
-                continue
-            for z in zips.split("|"):
-                z = z.strip().rsplit("/", 1)[-1].lower()
-                if z:
-                    out.add(z + "\t" + crc.zfill(8))
-with open(sys.argv[2], "w") as f:
-    for line in sorted(out):
-        f.write(line + "\n")
-' "$MS_WORK/mra_files.lst" "$idx" 2>/dev/null || return 1
-   MS_MRA_IDX_OK=1
-}
 
-# For every <rom> block of every .mra: are the CRCs of all its parts found in
-# the zip(s) it names (in the folder MiSTer uses)? This is what MiSTer itself
-# needs: the md5="..." of an .mra is computed on the assembled ROM data, not on
-# the zip file, so the per-part CRCs are the check that can be done on a zip.
-ms_mra_crc_check() {  # mame_root -> MS_WORK/mra_crc_bad.txt ; prints "checked bad"
-   local py
-   py=$(ms_python); [ -n "$py" ] || { echo "0 0"; return 1; }
-   "$py" -c '
-import os, re, sys, zipfile
-attr = re.compile(r"([A-Za-z_]+)\s*=\s*(?:\"([^\"]*)\"|'"'"'([^'"'"']*)'"'"')")
-rom = re.compile(r"<rom\b([^>]*?)(/?)>", re.I)
-part = re.compile(r"<part\b([^>]*?)/?>", re.I)
-root = sys.argv[2]
-cache = {}
-def crcs(z):
-    if z not in cache:
-        p = root + z if z.startswith("/") else os.path.join(root, "mame", z)
-        try:
-            cache[z] = {"%08x" % (i.CRC & 0xffffffff) for i in zipfile.ZipFile(p).infolist()}
-        except FileNotFoundError:
-            cache[z] = None
-        except Exception:
-            cache[z] = set()
-    return cache[z]
-checked = bad = 0
-out = open(sys.argv[3], "w")
-for path in open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines():
+
+# .mra analysis engine (python, one pass). Keeps a database (mra_db.json) with
+# size+date and the parsed content of every .mra and the CRC list of every zip,
+# so later runs only read the files that were added or changed; entries of
+# deleted files are dropped. Real .mra files are always taken; symbolic links
+# (Insert-Coin builds its menus with them) only when they point to an existing
+# .mra, never followed into folders; dead links are listed.
+read -r -d '' MS_PY_MRA <<'PYEOF'
+import json, os, re, sys, zipfile, time
+# usage: scan WORKDIR ROOT DIR...   (ROOT = parent of the mame folder MiSTer uses, or "")
+VERSION = 2
+work, root, dirs = sys.argv[2], sys.argv[3], sys.argv[4:]
+ATTR = re.compile(r"([A-Za-z_]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+ZIPA = re.compile(r"(?:^|\s)zip\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+ROM = re.compile(r"<rom\b([^>]*?)(/?)>", re.I)
+PART = re.compile(r"<part\b([^>]*?)/?>", re.I)
+def say(pct, text):
+    print("@P %d %s" % (pct, text), flush=True)
+def sig(st):
+    return "%d:%d" % (st.st_mtime_ns, st.st_size)
+dbp = os.path.join(work, "mra_db.json")
+try:
+    db = json.load(open(dbp))
+    if db.get("version") != VERSION:
+        raise ValueError
+except Exception:
+    db = {"version": VERSION, "mra": {}, "zip": {}}
+# 1) find .mra files: real files always, links only if they point to an existing .mra
+say(1, "Ricerca dei file .mra...")
+dead, seen, count = [], {}, 0
+for d in dirs:
+    if not os.path.isdir(d):
+        continue
+    for cur, dn, fn in os.walk(d, followlinks=False):
+        for n in dn:
+            p = os.path.join(cur, n)
+            if os.path.islink(p) and not os.path.exists(p):
+                dead.append("%s -> %s" % (p, os.readlink(p)))
+        for n in fn:
+            count += 1
+            if count % 500 == 0:
+                say(2, "Ricerca dei file .mra: %d file esaminati" % count)
+            p = os.path.join(cur, n)
+            if os.path.islink(p):
+                if not os.path.exists(p):
+                    dead.append("%s -> %s" % (p, os.readlink(p)))
+                    continue
+                if not os.path.isfile(p):
+                    continue
+            if not n.lower().endswith(".mra"):
+                continue
+            r = os.path.realpath(p)
+            if r in seen and not (seen[r] != r and p == r):
+                continue
+            seen[r] = p                    # prefer the real file over a link to it
+
+files = [(p, r) for r, p in seen.items()]
+# 2) parse only new or changed .mra (database by real path)
+old, new = db["mra"], {}
+parsed = cached = 0
+total = len(files) or 1
+for i, (p, r) in enumerate(files, 1):
+    if i % 100 == 0:
+        say(5 + 60 * i // total, "Lettura MRA %d di %d (nuovi o modificati: %d)\\n%s" % (i, len(files), parsed, os.path.basename(p)))
     try:
-        txt = open(path, encoding="utf-8", errors="replace").read()
+        s = sig(os.stat(r))
     except OSError:
         continue
-    for m in rom.finditer(txt):
+    e = old.get(r)
+    if e and e.get("sig") == s:
+        cached += 1
+        e["path"] = p
+        new[r] = e
+        continue
+    parsed += 1
+    try:
+        txt = open(r, encoding="utf-8", errors="replace").read()
+    except OSError:
+        continue
+    zips = [a or b for a, b in ZIPA.findall(txt)]
+    roms = []
+    for m in ROM.finditer(txt):
         if m.group(2) == "/":
             continue
-        a = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(m.group(1))}
+        a = {k.lower(): (v1 or v2) for k, v1, v2 in ATTR.findall(m.group(1))}
         end = txt.find("</rom>", m.end())
         body = txt[m.end(): end if end >= 0 else len(txt)]
         need = {}
-        for pm in part.finditer(body):
-            pa = {k.lower(): (v1 or v2) for k, v1, v2 in attr.findall(pm.group(1))}
+        for pm in PART.finditer(body):
+            pa = {k.lower(): (v1 or v2) for k, v1, v2 in ATTR.findall(pm.group(1))}
             c = pa.get("crc", "").strip().lower()
             z = pa.get("zip") or a.get("zip") or ""
             if c and z:
                 need.setdefault(z, set()).add(c.zfill(8))
-        for spec, want in need.items():
+        roms += [[z, sorted(c)] for z, c in need.items()]
+    new[r] = {"sig": s, "path": p, "zips": zips, "roms": roms}
+removed = len(set(old) - set(new))
+db["mra"] = new
+with open(os.path.join(work, "mra_files.lst"), "w") as f:
+    for e in new.values():
+        f.write(e["path"] + "\n")
+with open(os.path.join(work, "mra_deadlinks.txt"), "w") as f:
+    for l in dead:
+        f.write(l + "\n")
+with open(os.path.join(work, "mra_zips.txt"), "w") as f:
+    for e in new.values():
+        for z in e["zips"]:
+            f.write("%s\t%s\n" % (e["path"], z))
+idx = set()
+for e in new.values():
+    for spec, crcs in e["roms"]:
+        for z in spec.split("|"):
+            z = z.strip().rsplit("/", 1)[-1].lower()
+            if z:
+                idx.update("%s\t%s" % (z, c) for c in crcs)
+with open(os.path.join(work, "mra_crc.idx"), "w") as f:
+    for l in sorted(idx):
+        f.write(l + "\n")
+# 3) CRC check against the zips of the folder MiSTer uses (zip contents cached too)
+checked = bad = 0
+zold, znew = db["zip"], {}
+def crcs(z):
+    p = root + z if z.startswith("/") else os.path.join(root, "mame", z)
+    if p in znew:
+        return znew[p]["crcs"]
+    try:
+        s = sig(os.stat(p))
+    except OSError:
+        return None
+    e = zold.get(p)
+    if not (e and e.get("sig") == s):
+        try:
+            c = sorted("%08x" % (i.CRC & 0xffffffff) for i in zipfile.ZipFile(p).infolist())
+        except Exception:
+            c = []
+        e = {"sig": s, "crcs": c}
+    znew[p] = e
+    return e["crcs"]
+badf = open(os.path.join(work, "mra_crc_bad.txt"), "w")
+if root:
+    n = 0
+    for e in new.values():
+        n += 1
+        if n % 100 == 0:
+            say(65 + 30 * n // total, "Controllo CRC dentro gli zip: MRA %d di %d" % (n, len(new)))
+        for spec, want in e["roms"]:
             have, exists = set(), False
             for z in [x.strip() for x in spec.split("|") if x.strip()]:
                 h = crcs(z)
                 if h is not None:
                     exists = True
-                    have |= h
+                    have.update(h)
             if not exists:
-                continue          # missing zip: already reported by the existence check
+                continue
             checked += 1
-            miss = want - have
+            miss = set(want) - have
             if miss:
                 bad += 1
-                out.write("%s\t%s\t%d/%d\n" % (os.path.basename(path), spec, len(want) - len(miss), len(want)))
-out.close()
-print(checked, bad)
-' "$MS_WORK/mra_files.lst" "$1" "$MS_WORK/mra_crc_bad.txt" 2>/dev/null || { echo "0 0"; return 1; }
+                badf.write("%s\t%s\t%d/%d\n" % (os.path.basename(e["path"]), spec, len(want) - len(miss), len(want)))
+    db["zip"] = znew
+badf.close()
+tmp = dbp + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(db, f)
+os.replace(tmp, dbp)
+print("@S %d %d %d %d %d %d %d" % (len(new), len(dead), parsed, cached, removed, checked, bad), flush=True)
+PYEOF
+
+ms_mra_scan() {  # [mame_root] -> files in MS_WORK, sets MS_MRA_STATS="mra dead parsed cached removed checked bad"
+   local py line
+   py=$(ms_python); [ -n "$py" ] || { MS_MRA_STATS="0 0 0 0 0 0 0"; return 1; }
+   mkdir -p "$MS_WORK"
+   MS_MRA_STATS=""
+   local dirs=()
+   mapfile -t dirs < <(ms_mra_dirs)
+   while IFS= read -r line; do
+      case "$line" in
+         "@P "*) line="${line#@P }"; ms_progress "${line%% *}" "${line#* }" ;;
+         "@S "*) MS_MRA_STATS="${line#@S }" ;;
+      esac
+   done < <("$py" -c "$MS_PY_MRA" scan "$MS_WORK" "${1:-}" "${dirs[@]}" 2>>"$MS_LOG")
+   [ -n "$MS_MRA_STATS" ] || { MS_MRA_STATS="0 0 0 0 0 0 0"; return 1; }
+   ms_log "mra scan: $MS_MRA_STATS (mra dead parsed cached removed checked bad)"
+   MS_MRA_IDX_OK=1
+   return 0
 }
+
+ms_mra_files() { ms_mra_scan ""; }
+ms_mra_crc_index() { ms_mra_scan ""; }
 
 ms_mra_score() {  # zipname file -> "matched/expected" CRCs the .mra files ask for in that zip
    local py
@@ -1220,35 +1308,6 @@ ms_mra_dirs() {  # _Arcade folders to analyse, one per line
    printf '%s\n' "${dirs[@]}"
 }
 
-# Every .mra to analyse, unique by real path, written to MS_WORK/mra_files.lst.
-# Real files are always taken. Symbolic links (Insert-Coin builds its menus
-# with them) are taken only when they point to an existing .mra; dead links
-# and links to folders are not followed and are listed in mra_deadlinks.txt.
-ms_mra_files() {
-   local d f t lst="$MS_WORK/mra_files.lst" dead="$MS_WORK/mra_deadlinks.txt"
-   mkdir -p "$MS_WORK"; : > "$lst"; : > "$dead"
-   local -A seen=()
-   while IFS= read -r d; do
-      [ -d "$d" ] || continue
-      while IFS= read -r -d '' f; do
-         t=$(ms_realpath "$f")
-         [ -n "${seen[$t]:-}" ] && continue
-         seen[$t]=1; echo "$f" >> "$lst"
-      done < <(find "$d" -type f -iname '*.mra' -print0 2>/dev/null)
-      while IFS= read -r -d '' f; do
-         if [ ! -e "$f" ]; then
-            echo "$f -> $(readlink -- "$f" 2>/dev/null)" >> "$dead"
-            continue
-         fi
-         [ -f "$f" ] || continue                       # link to a folder: not followed
-         case "${f,,}" in *.mra) ;; *) continue ;; esac
-         t=$(ms_realpath "$f")
-         [ -n "${seen[$t]:-}" ] && continue
-         seen[$t]=1; echo "$f" >> "$lst"
-      done < <(find "$d" -type l -print0 2>/dev/null)
-   done < <(ms_mra_dirs)
-   ms_log "mra files: $(wc -l < "$lst" | tr -d ' '), dead links: $(wc -l < "$dead" | tr -d ' ')"
-}
 
 ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
    local eff root dirs=() d rep zips mra spec alt found missing=0 total=0 elsewhere=0 z cand
@@ -1263,22 +1322,17 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
    mapfile -t dirs < <(ms_mra_dirs)
    zips="$MS_WORK/mra_zips.txt"
    : > "$zips"
-   ms_progress 1 "Ricerca dei file .mra (i collegamenti morti vengono saltati)..."
-   ms_mra_files
-   ms_progress 5 "Lettura dei file .mra..."
-   local chunk=() nmra ndead
-   nmra=$(wc -l < "$MS_WORK/mra_files.lst" | tr -d ' ')
-   ndead=$(wc -l < "$MS_WORK/mra_deadlinks.txt" | tr -d ' ')
-   # "file<TAB>zip spec" for every rom/part with a zip attribute (200 files per grep)
-   while mapfile -t -n 200 chunk && [ ${#chunk[@]} -gt 0 ]; do
-      grep -HoE "(^|[[:space:]])zip=(\"[^\"]*\"|'[^']*')" -- "${chunk[@]}" /dev/null 2>/dev/null |
-         sed -E "s/^(.*\.[mM][rR][aA]):[[:space:]]*zip=[\"'](.*)[\"']$/\1\t\2/" >> "$zips"
-   done < "$MS_WORK/mra_files.lst"
+   local nmra ndead st=()
+   ms_mra_scan "$root"
+   read -r -a st <<< "$MS_MRA_STATS"
+   nmra=${st[0]}; ndead=${st[1]}
+   ms_progress 96 "Controllo delle ROM mancanti..."
    {
       echo "Verifica MRA"
       echo "Cartella ROM usata da MiSTer: $eff"
       echo "Cartelle MRA analizzate: ${dirs[*]}"
       echo "File .mra analizzati: $nmra (anche tramite collegamenti validi, senza doppioni)"
+      echo "  letti ora (nuovi o modificati): ${st[2]}, dal database: ${st[3]}, tolti dal database (eliminati): ${st[4]}"
       echo "Collegamenti morti saltati: $ndead"
       echo
    } >> "$rep"
@@ -1320,9 +1374,7 @@ ms_check_mra() {  # writes MS_WORK/mra_report.txt ; 0 when nothing is missing
          done
       fi
    done < "$zips"
-   local crcres=""
-   ms_progress 95 "Controllo dei CRC dentro gli zip..."
-   [ "$MS_CFG_VERIFY_ZIP" = 1 ] && crcres=$(ms_mra_crc_check "$root")
+   local crcres="${st[5]} ${st[6]}"
    {
       echo
       echo "ROM richieste dagli MRA: $total, mancanti: $missing (di cui $elsewhere presenti in un'altra cartella mame)."
