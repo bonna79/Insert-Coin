@@ -42,7 +42,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.4.0"
+MS_VERSION="1.4.1"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -330,7 +330,7 @@ ms_mister_mame_dir() {  # effective folder, or MiSTer's default when none exists
    ms_effective_mame_dir || echo "$MS_BASE/games/mame"
 }
 
-ms_all_mame_dirs() {  # every existing mame folder (incl. usb6+), unique by real path
+ms_all_mame_dirs() {  # every existing mame folder (incl. usb6+), unique by device:inode (one disk mounted twice counts once)
    local d seen=" " r n
    {
       ms_candidates
@@ -342,14 +342,26 @@ ms_all_mame_dirs() {  # every existing mame folder (incl. usb6+), unique by real
       done < <(ms_list_usb)
    } | while IFS= read -r d; do
       [ -d "$d" ] || continue
-      r=$(ms_realpath "$d")
+      r=$(ms_dir_id "$d")
       case "$seen" in *" $r "*) continue ;; esac
       seen="$seen$r "
       echo "$d"
    done
 }
 
-ms_same_dir() { [ "$(ms_realpath "$1")" = "$(ms_realpath "$2")" ]; }
+ms_dir_id() {  # dir -> device:inode (same folder even through two mount points)
+   stat -L -c '%d:%i' -- "$1" 2>/dev/null || ms_realpath "$1"
+}
+
+ms_same_dir() {
+   [ "$(ms_realpath "$1")" = "$(ms_realpath "$2")" ] && return 0
+   [ -e "$1" ] && [ -e "$2" ] && [ "$(ms_dir_id "$1")" = "$(ms_dir_id "$2")" ]
+}
+
+ms_double_mounts() {  # -> "mountpoint<TAB>mountpoint<TAB>device" for every device mounted twice under /media/usbN
+   awk -v m="$MS_MEDIA/usb" 'index($2, m) == 1 && substr($2, length(m) + 1) ~ /^[0-9]+$/ {
+         if ($1 in first) print first[$1] "\t" $2 "\t" $1; else first[$1] = $2 }' "$MS_MOUNTS_FILE" 2>/dev/null
+}
 
 ms_count_files() {
    find "$1" -path "$1/$MS_TMP_NAME" -prune -o -type f -print 2>/dev/null | wc -l | tr -d ' '
@@ -390,7 +402,10 @@ ms_status_warnings() {
    if [ -n "$eff" ] && [ ! -d "$dest" ]; then
       echo "Nota: $dest non esiste ancora (verra' creata). Ora MiSTer usa $eff."
    fi
-   local d n dirs=()
+   local d n dirs=() a b dev
+   while IFS=$'\t' read -r a b dev; do
+      [ -n "$a" ] && echo "Nota: $a e $b sono lo stesso disco ($dev) montato due volte: viene contato una volta sola."
+   done < <(ms_double_mounts)
    mapfile -t dirs < <(ms_all_mame_dirs)
    for d in "${dirs[@]}"; do
       [ -n "$eff" ] && ms_same_dir "$d" "$eff" && continue
@@ -1482,6 +1497,11 @@ ms_delete_unused() {  # dir mode(dups|all) ; writes MS_WORK/unused_report.txt
       i=$(( i + 1 ))
       ms_progress $(( i * 100 / total )) "File $i di $total: $rel\\neliminati $del - tenuti $kept"
       if [ "$mode" = all ]; then
+         # never delete a file that is the very same file of the active folder (same disk mounted twice)
+         if [ -n "$eff" ] && [ -e "$eff/$rel" ] &&
+            [ "$(stat -c '%d:%i' -- "$f" 2>/dev/null)" = "$(stat -c '%d:%i' -- "$eff/$rel" 2>/dev/null)" ]; then
+            kept=$(( kept + 1 )); echo "TENUTO (e' lo stesso file di $eff): $f" >> "$rep"; continue
+         fi
          rm -f -- "$f" && { del=$(( del + 1 )); ms_romdb_forget "$f" NON_USATE; }
          continue
       fi
