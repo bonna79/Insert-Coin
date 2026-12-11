@@ -15,6 +15,12 @@
 #   - keep a ROM database (rom_db.tsv: the quick verification only reads new
 #     or changed ROMs) and a history of every operation (history.log)
 #   - keep all settings in mame_storage.ini (edited from the menu)
+#   - keep merged ROMs (several regions / other version, bigger than the
+#     archive.org copy): never "bad", never re-downloaded or replaced
+#   - Insert-Coin setup menu (setup.ini options, same GUI), install / update of
+#     the official Insert-Coin files and update run (run.sh), Neo Geo and
+#     Game & Watch ROMs also on USB
+#   - CRT settings for the menu / scripts picture on the VGA output (15/31 kHz)
 #
 #  How MiSTer finds MAME ROMs (Main_MiSTer: file_io.cpp findPrefixDir() and
 #  support/arcade/mra_loader.cpp set_arcade_root()):
@@ -34,6 +40,12 @@
 #   insertcoin_mame_storage.sh --verify [--full]  verify ROMs already present
 #                                            (--full also re-reads unchanged ROMs)
 #   insertcoin_mame_storage.sh --history     operation history and errors
+#   insertcoin_mame_storage.sh --insertcoin  Insert-Coin setup menu (setup.ini) and update
+#   insertcoin_mame_storage.sh --ic-update   Insert-Coin update without menu (run.sh + ROMs)
+#   insertcoin_mame_storage.sh --ic-install  install / update only the Insert-Coin files (official list)
+#   insertcoin_mame_storage.sh --neogeo | --gnw   Neo Geo ROMs / Game & Watch (SD or USB)
+#   insertcoin_mame_storage.sh --crt         CRT settings (VGA output of menu and scripts)
+#   insertcoin_mame_storage.sh --crt-off     emergency: remove the CRT settings from MiSTer.ini
 #   insertcoin_mame_storage.sh --db-status   ROM database summary
 #   insertcoin_mame_storage.sh --duplicates [--yes]  report (and remove) duplicates
 #   insertcoin_mame_storage.sh --check-mra   check .mra -> ROM resolution
@@ -42,7 +54,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.4.1"
+MS_VERSION="1.5.0"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -80,6 +92,7 @@ ms_config_defaults() {
    MS_CFG_RETRIES=3
    MS_CFG_USE_IN_INSERTCOIN=1
    MS_CFG_DUP_AFTER_DOWNLOAD=0
+   MS_CFG_PACK_TARGET=""
 }
 
 # =============================================================================
@@ -145,6 +158,12 @@ ms_drop_cache() {  # so that the next read really comes from the device
    return 0
 }
 
+ms_strip_ansi() {  # [file] -> text without colour codes (busybox sed has no \x1b: real ESC byte)
+   local e
+   e=$(printf '\033')
+   sed "s/${e}\[[0-9;]*m//g" "$@"
+}
+
 ms_python() {
    if command -v python3 >/dev/null 2>&1; then echo python3
    elif command -v python >/dev/null 2>&1; then echo python
@@ -169,6 +188,22 @@ sys.exit(1 if z.testzip() is not None else 0)' "$f" >/dev/null 2>&1
    [ "$(head -c 2 -- "$f" 2>/dev/null)" = "PK" ]
 }
 
+ms_fetch_progress() {  # url file [expected size] : ms_fetch, showing the MB received while it runs
+   local tk rc pct="${MS_PG_PCT:-0}" txt="${MS_PG_TXT:-}" exp="${3:-}"
+   if [ "${MS_GAUGE:-0}" != 1 ]; then ms_fetch "$1" "$2"; return; fi
+   (
+      while sleep 2; do
+         s=$(ms_size "$2")
+         if [ -n "$exp" ] && [ "$exp" -gt 0 ] 2>/dev/null; then t="$(ms_human "$s") di $(ms_human "$exp")"; else t=$(ms_human "$s"); fi
+         ms_progress "$pct" "$txt\\nfile in corso: $t"
+      done
+   ) &
+   tk=$!
+   ms_fetch "$1" "$2"; rc=$?
+   kill "$tk" 2>/dev/null; wait "$tk" 2>/dev/null
+   return "$rc"
+}
+
 ms_fetch() {  # url -> file ; 0 on success
    local url="$1" out="$2"
    rm -f -- "$out"
@@ -187,6 +222,7 @@ ms_fetch() {  # url -> file ; 0 on success
 # its normal output goes to a log shown at the end. Elsewhere: one status line.
 ms_progress() {  # pct text
    local pct="${1:-0}"
+   MS_PG_PCT="$pct"; MS_PG_TXT="${2:-}"
    [ "$pct" -lt 0 ] 2>/dev/null && pct=0
    [ "$pct" -gt 100 ] 2>/dev/null && pct=100
    if [ "${MS_GAUGE:-0}" = 1 ]; then
@@ -250,6 +286,8 @@ ms_config_load() {
    MS_CFG_DUP_AFTER_DOWNLOAD=$(ms_bool "$(ms_ini_get "$MS_INI" remove_duplicates_after_download)" 0)
    v=$(ms_ini_get "$MS_INI" retries)
    case "$v" in [1-9]) MS_CFG_RETRIES="$v" ;; esac
+   v=$(ms_ini_get "$MS_INI" packs_target)
+   if [ -n "$v" ] && ms_valid_target "$v"; then MS_CFG_PACK_TARGET="$v"; fi
    return 0
 }
 
@@ -267,6 +305,7 @@ ms_config_save() {  # atomic write + read back check
       echo "retries=$MS_CFG_RETRIES"
       echo "use_in_insertcoin=$MS_CFG_USE_IN_INSERTCOIN"
       echo "remove_duplicates_after_download=$MS_CFG_DUP_AFTER_DOWNLOAD"
+      echo "packs_target=$MS_CFG_PACK_TARGET"
    } > "$tmp" || { rm -f "$tmp"; return 1; }
    sync
    mv -f "$tmp" "$MS_INI" || { rm -f "$tmp"; return 1; }
@@ -538,12 +577,77 @@ ms_romdb_move() {  # old_path new_path source : the file was copied and verified
 
 # 0 = the quick verification can trust the last check of this file
 ms_romdb_fresh() {  # path size mtime want_md5
-   local e esize emt emd5 est
+   local e esize emt emd5 est esrc
    e="${MS_RDB_E[$1]:-}"
    [ -n "$e" ] || return 1
-   IFS=$'\t' read -r esize emt emd5 est _ <<< "$e"
+   IFS=$'\t' read -r esize emt emd5 est _ _ esrc <<< "$e"
    [ "$est" = ok ] && [ "$esize" = "$2" ] && [ "$emt" = "$3" ] || return 1
+   [ "$esrc" = MERGE ] && return 0       # merged ROM kept on purpose: not the archive.org one
    [ -z "$4" ] || [ "$MS_CFG_VERIFY_MD5" != 1 ] || [ "$emd5" = "$4" ]
+}
+
+ms_romdb_trusted() {  # path : merged ROM (several regions / other version) kept on purpose
+   local e esrc
+   e="${MS_RDB_E[$1]:-}"
+   [ -n "$e" ] || return 1
+   IFS=$'\t' read -r _ _ _ _ _ _ esrc <<< "$e"
+   [ "$esrc" = MERGE ]
+}
+
+# stdin: name<TAB>path<TAB>size<TAB>mtime<TAB>reason<TAB>archive_size
+# stdout: same + <TAB>KEEP|BAD<TAB>detail
+# KEEP = readable zip (every CRC tested) that holds every part CRC the .mra
+# files ask for, or (no CRC in the .mra files) bigger than the archive.org copy
+ms_merge_classify() {
+   local py
+   py=$(ms_python); [ -n "$py" ] || { awk -F'\t' '{ print $0 "\tBAD\tpython non disponibile" }'; return 0; }
+   "$py" -c '
+import sys, zipfile
+idx = {}
+try:
+    for line in open(sys.argv[1]):
+        z, _, c = line.rstrip("\n").partition("\t")
+        idx.setdefault(z, set()).add(c)
+except OSError:
+    pass
+for line in sys.stdin:
+    f = line.rstrip("\n").split("\t")
+    if len(f) < 6:
+        continue
+    name, path, size, asize = f[0], f[1], f[2], f[5]
+    try:
+        with zipfile.ZipFile(path) as z:
+            good = z.testzip() is None
+            have = {"%08x" % (i.CRC & 0xffffffff) for i in z.infolist()}
+        # a real zip ends with its end record: bytes after it = damaged / appended data
+        with open(path, "rb") as fh:
+            fh.seek(0, 2); fsz = fh.tell(); fh.seek(max(0, fsz - 65557)); tail = fh.read()
+        k = tail.rfind(b"PK\x05\x06")
+        if k < 0 or k + 22 + int.from_bytes(tail[k + 20:k + 22], "little") != len(tail):
+            good = False
+    except Exception:
+        good, have = False, set()
+    want = idx.get(name.lower(), set())
+    if not good:
+        res, det = "BAD", "archivio zip danneggiato"
+    else:
+        try:
+            big = int(size or 0) > int(asize or 0) > 0
+        except ValueError:
+            big = False
+        n = len(want & have)
+        if want and n == len(want):
+            res, det = "KEEP", "zip integro con tutti i CRC richiesti dagli MRA (%d/%d)" % (n, len(want))
+        elif big:
+            # merged sets of several regions are bigger: never thrown away
+            cov = (" (CRC MRA %d/%d)" % (n, len(want))) if want else ""
+            res, det = "KEEP", "zip integro e piu grande della copia archive.org (merge)" + cov
+        elif want:
+            res, det = "BAD", "zip integro ma mancano CRC richiesti dagli MRA (%d/%d)" % (n, len(want))
+        else:
+            res, det = "BAD", "zip integro ma diverso da archive.org e nessun CRC negli MRA per verificarlo"
+    print("\t".join(f[:6] + [res, det]), flush=True)
+' "$MS_WORK/mra_crc.idx" 2>>"$MS_LOG"
 }
 
 ms_romdb_compact() {  # one line per path, deleted entries dropped ; atomic
@@ -653,7 +757,7 @@ ms_download_rom() {
    tmp="$tmpdir/$name.part"
    for (( attempt = 1; attempt <= MS_CFG_RETRIES; attempt++ )); do
       rm -f -- "$tmp"
-      if ! ms_fetch "$MS_ARCHIVE_URL/$(ms_urlencode "$name")" "$tmp"; then
+      if ! ms_fetch_progress "$MS_ARCHIVE_URL/$(ms_urlencode "$name")" "$tmp" "${MS_META_SIZE[$name]:-}"; then
          MS_LAST_MSG="download fallito"
          ms_log "$name: attempt $attempt: download failed"
          continue
@@ -799,7 +903,7 @@ ms_download_all() {  # non-interactive worker, prints progress ; 0 if no failure
 #   "ok" check in the database are not read again ; "full": read everything
 ms_verify_existing() {
    local mode="${1:-quick}" names=() name n=0 bad=0 good=0 unknown=0 cached=0 dest total i=0
-   local size mt f p want
+   local size mt f p want merged=0 mcand=()
    declare -A cur=()
    dest=$(ms_dest_dir)
    : > "$MS_WORK/bad.lst" 2>/dev/null || { mkdir -p "$MS_WORK"; : > "$MS_WORK/bad.lst"; }
@@ -827,7 +931,7 @@ ms_verify_existing() {
       if [ -n "${cur[$name]:-}" ]; then size="${cur[$name]%%|*}"; mt="${cur[$name]#*|}"; fi
       want="${MS_META_MD5[$name]:-}"
       if [ "$mode" != full ] && [ -n "$size" ] && ms_romdb_fresh "$p" "$size" "$mt" "$want" &&
-         { [ -z "${MS_META_SIZE[$name]:-}" ] || [ "${MS_META_SIZE[$name]}" = "$size" ]; }; then
+         { [ -z "${MS_META_SIZE[$name]:-}" ] || [ "${MS_META_SIZE[$name]}" = "$size" ] || ms_romdb_trusted "$p"; }; then
          good=$(( good + 1 )); cached=$(( cached + 1 ))
          [ -n "${MS_META_SIZE[$name]:-}" ] || unknown=$(( unknown + 1 ))
          (( cached % 50 == 0 )) && ms_progress $(( i * 100 / total )) "Verifica ROM $n: $name (gia' controllata)\\ncorrette $good - non valide $bad - dal database $cached"
@@ -839,13 +943,43 @@ ms_verify_existing() {
          [ -n "${MS_META_SIZE[$name]:-}" ] || unknown=$(( unknown + 1 ))
          ms_romdb_put "$p" ok "verificata" VERIFICA "$MS_LAST_MD5" "$size" "$mt"
       else
+         case "$MS_LAST_MSG" in
+            "dimensione errata"*|"MD5 errato")
+               # different from archive.org: maybe a merged / other version, decided below
+               mcand+=("$name"$'\t'"$p"$'\t'"$size"$'\t'"$mt"$'\t'"$MS_LAST_MSG"$'\t'"${MS_META_SIZE[$name]:-0}")
+               continue ;;
+         esac
          bad=$(( bad + 1 ))
          printf '%s\t%s\n' "$name" "$MS_LAST_MSG" >> "$MS_WORK/bad.lst"
          ms_romdb_put "$p" bad "$MS_LAST_MSG" VERIFICA "$MS_LAST_MD5" "$size" "$mt"
          ms_hist VERIFICA ERRORE "$p" "$MS_LAST_MSG"
       fi
    done
+   : > "$MS_WORK/merge_kept.txt"
+   if [ "${#mcand[@]}" -gt 0 ]; then
+      local mname mp msz mmt mwhy res detail
+      ms_progress 96 "ROM diverse da archive.org: controllo se sono merge complete (CRC degli MRA)..."
+      ms_mra_scan "" >/dev/null 2>&1
+      while IFS=$'\t' read -r mname mp msz mmt mwhy _ res detail; do
+         [ -n "$mname" ] || continue
+         if [ "$res" = KEEP ]; then
+            good=$(( good + 1 )); merged=$(( merged + 1 ))
+            ms_romdb_put "$mp" ok "versione diversa da archive.org, tenuta: $detail" MERGE "" "$msz" "$mmt"
+            ms_hist VERIFICA TENUTA "$mp" "versione diversa da archive.org ($mwhy): $detail"
+            printf '%s\t%s\n' "$mname" "$detail" >> "$MS_WORK/merge_kept.txt"
+         else
+            bad=$(( bad + 1 ))
+            printf '%s\t%s\n' "$mname" "$mwhy; $detail" >> "$MS_WORK/bad.lst"
+            ms_romdb_put "$mp" bad "$mwhy; $detail" VERIFICA "" "$msz" "$mmt"
+            ms_hist VERIFICA ERRORE "$mp" "$mwhy; $detail"
+         fi
+      done < <(printf '%s\n' "${mcand[@]}" | ms_merge_classify)
+   fi
    ms_progress 100 "Fatto"; ms_progress_end
+   if [ "$merged" -gt 0 ]; then
+      echo "ROM diverse da archive.org ma complete (merge o altra versione): $merged, tenute e mai sostituite:"
+      awk -F'\t' '{ print "  " $1 " (" $2 ")" }' "$MS_WORK/merge_kept.txt"
+   fi
    ms_say "$MS_C_BLUE" "Verificate $n ROM: $good corrette, $bad da riscaricare ($unknown senza riferimento archive.org)."
    if [ "$cached" -gt 0 ]; then
       echo "Di queste $cached erano gia' state controllate e non sono cambiate (database): non rilette."
@@ -867,6 +1001,9 @@ ms_redownload_bad() {  # keeps the old file until the new one is verified
    while IFS=$'\t' read -r name reason; do
       [ -n "$name" ] || continue
       i=$(( i + 1 ))
+      if ms_romdb_trusted "$dest/$name"; then   # merged ROM: never replaced
+         echo "$name: tenuta (ROM merge / altra versione), non sostituita"; continue
+      fi
       ms_progress $(( i * 100 / n )) "Nuovo download $i di $n: $name"
       mv -f -- "$dest/$name" "$bakdir/$name" 2>/dev/null
       printf '%s (%s) ... ' "$name" "$reason"
@@ -1666,6 +1803,901 @@ ms_insertcoin_dl() {  # same output style as Insert-Coin's dl()
 }
 
 # =============================================================================
+#  Insert-Coin setup (setup.ini) and update, with the same GUI.
+#  The ROM downloads (MAME, Neo Geo, Game & Watch) are done by this script,
+#  in the folder MiSTer really uses (micro SD or USB): run.sh is started with
+#  mame_rom=0 gnw_rom=0 main_mister=0 and setup.ini is put back right after.
+# =============================================================================
+MS_IC_INI="${MS_IC_INI:-$MS_IC_DIR/setup.ini}"
+MS_NEO_URL="${MS_NEO_URL:-https://archive.org/download/mister-neogeo-pack}"
+MS_NEO_META_URL="${MS_NEO_META_URL:-$MS_NEO_URL/mister-neogeo-pack_files.xml}"
+MS_NEO_XML_URL="${MS_NEO_XML_URL:-https://raw.githubusercontent.com/funkycochise/Insert-Coin_Res/main/romsets.xml}"
+MS_GNW_URL="${MS_GNW_URL:-https://archive.org/download/gw_mister}"
+MS_GNW_META_URL="${MS_GNW_META_URL:-$MS_GNW_URL/gw_mister_files.xml}"
+MS_MAIN_URL="${MS_MAIN_URL:-https://raw.githubusercontent.com/funkycochise/Main_MiSTer/master/releases/MiSTer}"
+MS_REBOOT_CMD="${MS_REBOOT_CMD:-reboot}"
+
+# section key default label  (same keys and defaults as Insert-Coin's setup.py)
+MS_IC_KEYS='update insertcoin_menu 1 Crea/aggiorna il menu Insert-Coin (MRA arcade)
+update additional_res 0 Risorse aggiuntive (core arcade rbf e MRA extra)
+update console_core 0 Aggiorna core console e home computer (rbf)
+update mame_rom 0 Scarica ROM MAME (nella cartella scelta: SD o USB)
+update neo_rom 0 Scarica ROM Neo Geo (SD o USB)
+update gnw_rom 0 Scarica Game & Watch (SD o USB)
+update main_mister 0 Aggiorna il Main MiSTer beta (poi riavvio)
+update dualsdram 0 Core Single/Dual SDRAM
+console psx 1 PlayStation
+console s32x 1 Sega 32X
+console saturn 1 Sega Saturn
+console sgb 1 Super Game Boy
+console neogeo 1 Neo Geo
+console n64 1 Nintendo 64
+console jaguar 1 Atari Jaguar
+console cdi 1 Philips CD-i
+console pce 1 PC Engine / TurboGrafx
+console nes 1 NES
+console snes 1 SNES
+console megadrive 1 Mega Drive / Genesis
+console virtualboy 1 Virtual Boy
+console pana3do 1 Panasonic 3DO
+clean console_mgl 0 Elimina i vecchi file .mgl delle console
+clean obsolete_core 0 Elimina i core obsoleti
+clean remove_other 0 Elimina altri file inutili (vecchie versioni)
+folder essential 1 Cartella Essential
+folder rootfolder 1 Menu Insert-Coin nella radice (non in _Arcade)
+folder show_system 1 Cartelle per sistema
+folder show_genre 1 Cartelle per genere
+folder manufacturer_subfolder 0 Sottocartelle per produttore
+folder action 1 Genere: Action
+folder beat 1 Genere: Beat em up
+folder horizontal 1 Genere: Orizzontali
+folder newest 1 Cartella Novita
+folder puzzle 1 Genere: Puzzle
+folder sport 1 Genere: Sport
+folder stg_h 1 Genere: Sparatutto orizzontali
+folder stg_v 1 Genere: Sparatutto verticali
+folder vertical 1 Genere: Verticali
+folder vsf 1 Genere: Picchiaduro
+folder rng_h 1 Genere: Run and gun orizzontali
+folder rng_v 1 Genere: Run and gun verticali'
+
+ms_ic_keys() {  # [section] -> "section key default label" lines
+   if [ -n "${1:-}" ]; then awk -v s="$1" '$1 == s' <<< "$MS_IC_KEYS"; else echo "$MS_IC_KEYS"; fi
+}
+
+ms_ic_default() {  # key
+   awk -v k="$1" '$2 == k { print $3; exit }' <<< "$MS_IC_KEYS"
+}
+
+ms_ic_get() {  # key -> value from setup.ini, default when missing or not valid
+   local v d
+   d=$(ms_ic_default "$1")
+   v=$(ms_ini_get "$MS_IC_INI" "$1")
+   if [ "$1" = dualsdram ]; then
+      case "$v" in 0|1|2) echo "$v" ;; *) echo "$d" ;; esac
+   else
+      case "$v" in 0|1) echo "$v" ;; *) echo "$d" ;; esac
+   fi
+}
+
+# Writes key=value pairs into setup.ini like setup.py does (sections kept,
+# missing sections/keys added with the defaults, "key=value" without spaces),
+# atomically, with a read back check. Only known keys with valid values.
+ms_ic_set() {  # key=value ...
+   local py kv k v
+   for kv in "$@"; do
+      k="${kv%%=*}"; v="${kv#*=}"
+      [ -n "$(ms_ic_default "$k")" ] || { MS_LAST_MSG="opzione sconosciuta: $k"; return 1; }
+      case "$k:$v" in dualsdram:[012]|*:[01]) ;; *) MS_LAST_MSG="valore non valido: $kv"; return 1 ;; esac
+   done
+   py=$(ms_python); [ -n "$py" ] || { MS_LAST_MSG="python non disponibile"; return 1; }
+   [ -d "${MS_IC_INI%/*}" ] || { MS_LAST_MSG="cartella Insert-Coin non trovata (${MS_IC_INI%/*})"; return 1; }
+   if ! printf '%s\n' "$MS_IC_KEYS" | "$py" -c '
+import configparser, os, sys
+ini, pairs = sys.argv[1], sys.argv[2:]
+defaults = []
+for line in sys.stdin:
+    f = line.split()
+    if len(f) >= 3:
+        defaults.append((f[0], f[1], f[2]))
+p = configparser.RawConfigParser()
+p.optionxform = str
+if os.path.exists(ini):
+    p.read(ini, encoding="utf-8")
+for sec, key, val in defaults:
+    if not p.has_section(sec):
+        p.add_section(sec)
+    if not p.has_option(sec, key):
+        p.set(sec, key, val)
+where = {key: sec for sec, key, _ in defaults}
+for kv in pairs:
+    k, v = kv.split("=", 1)
+    p.set(where[k], k, v)
+tmp = ini + ".ms_tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    for sec in p.sections():
+        f.write("[%s]\n" % sec)
+        for k, v in p.items(sec):
+            f.write("%s=%s\n" % (k.strip(), str(v).strip()))
+        f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+chk = configparser.RawConfigParser()
+chk.optionxform = str
+chk.read(tmp, encoding="utf-8")
+for kv in pairs:
+    k, v = kv.split("=", 1)
+    if chk.get(where[k], k) != v:
+        sys.exit("read back")
+os.replace(tmp, ini)
+' "$MS_IC_INI" "$@" 2>>"$MS_LOG"; then
+      rm -f -- "$MS_IC_INI.ms_tmp"
+      MS_LAST_MSG="scrittura di setup.ini non riuscita"
+      return 1
+   fi
+   sync
+   ms_log "setup.ini: $*"
+   return 0
+}
+
+ms_ic_reset() {  # every option back to Insert-Coin's default
+   local s k d pairs=()
+   while read -r s k d _; do pairs+=("$k=$d"); done <<< "$MS_IC_KEYS"
+   ms_ic_set "${pairs[@]}"
+}
+
+# A run interrupted (power off...) leaves setup.ini with the ROM options off:
+# the original copy is put back at the next start.
+ms_ic_recover() {
+   [ -f "$MS_IC_INI.ms_orig" ] || return 0
+   mv -f -- "$MS_IC_INI.ms_orig" "$MS_IC_INI" && sync && ms_log "setup.ini restored after an interrupted update"
+   return 0
+}
+
+# ----- Neo Geo / Game & Watch: lists, folders, downloads ---------------------
+ms_pack_info() {  # kind -> sets PK_DIR PK_TITLE PK_URL PK_META PK_LIST PK_FN PK_OP PK_ZIP
+   case "$1" in
+      neo) PK_DIR=NEOGEO; PK_TITLE="Neo Geo"; PK_URL="$MS_NEO_URL"; PK_META="$MS_NEO_META_URL"
+           PK_LIST=neogeo.sh; PK_FN=neo; PK_OP=NEOGEO; PK_ZIP=1 ;;
+      gnw) PK_DIR="Game And Watch"; PK_TITLE="Game & Watch"; PK_URL="$MS_GNW_URL"; PK_META="$MS_GNW_META_URL"
+           PK_LIST=gw.sh; PK_FN=dl; PK_OP=GNW; PK_ZIP=0 ;;
+      *) return 1 ;;
+   esac
+}
+
+ms_pack_list() {  # kind -> file names from Insert-Coin's neogeo.sh / gw.sh
+   local src
+   ms_pack_info "$1" || return 1
+   src="$MS_IC_DIR/update/$PK_LIST"
+   if [ ! -f "$src" ]; then
+      mkdir -p "$MS_WORK" 2>/dev/null
+      src="$MS_WORK/$PK_LIST"
+      if ms_fetch "$MS_LIST_URL/$PK_LIST" "$src.new"; then mv -f -- "$src.new" "$src"
+      else rm -f -- "$src.new"; [ -f "$src" ] || return 1; fi
+   fi
+   sed -n "s/^[[:space:]]*${PK_FN}[[:space:]][[:space:]]*\"\\([^\"/]*\\)\".*/\\1/p" "$src" | tr -d '\r' |
+      awk 'NF && substr($0, 1, 1) != "." && !seen[$0]++'
+}
+
+ms_pack_candidates() {  # folder name -> MiSTer search order (same rule as games/mame)
+   local x n="$1"
+   for (( x = 0; x <= MS_USB_MAX; x++ )); do
+      echo "$MS_MEDIA/usb$x/$n"
+      echo "$MS_MEDIA/usb$x/games/$n"
+   done
+   echo "$MS_MEDIA/network/$n"; echo "$MS_MEDIA/network/games/$n"
+   echo "$MS_BASE/cifs/$n"; echo "$MS_BASE/cifs/games/$n"
+   echo "$MS_BASE/$n"; echo "$MS_BASE/games/$n"
+}
+
+ms_pack_effective() {  # folder name -> folder MiSTer uses now (nothing if none)
+   local d
+   while IFS= read -r d; do
+      [ -d "$d" ] && { echo "$d"; return 0; }
+   done < <(ms_pack_candidates "$1")
+   return 1
+}
+
+ms_pack_rank() {  # folder name, path -> position in the search order (99 = never used)
+   local d i=0
+   while IFS= read -r d; do
+      i=$(( i + 1 ))
+      [ "$d" = "$2" ] && { echo "$i"; return 0; }
+   done < <(ms_pack_candidates "$1")
+   echo 99
+}
+
+ms_pack_target() {  # -> device for Neo Geo / Game & Watch (setting, else the MAME one)
+   if [ -n "${MS_CFG_PACK_TARGET:-}" ] && ms_valid_target "$MS_CFG_PACK_TARGET"; then
+      echo "$MS_CFG_PACK_TARGET"
+   else
+      echo "$MS_CFG_TARGET"
+   fi
+}
+
+ms_pack_dest() {  # kind [target] -> folder to fill on that device
+   local t="${2:-$(ms_pack_target)}"
+   ms_pack_info "$1" || return 1
+   if [ -d "$t/$PK_DIR" ]; then echo "$t/$PK_DIR"; else echo "$t/games/$PK_DIR"; fi
+}
+
+# 0 = ok to use dest ; sets MS_PACK_FROM when the files of the folder used now
+# must be copied first (the new folder takes priority in MiSTer)
+ms_pack_plan() {  # kind dest
+   local eff rd re
+   MS_PACK_FROM=""; MS_LAST_MSG=""
+   ms_pack_info "$1" || return 1
+   eff=$(ms_pack_effective "$PK_DIR") || return 0
+   ms_same_dir "$eff" "$2" && return 0
+   rd=$(ms_pack_rank "$PK_DIR" "$2"); re=$(ms_pack_rank "$PK_DIR" "$eff")
+   if [ "$rd" -lt "$re" ]; then
+      [ -n "$(find "$eff" -mindepth 1 -maxdepth 1 ! -name "$MS_TMP_NAME" -print -quit 2>/dev/null)" ] && MS_PACK_FROM="$eff"
+      return 0
+   fi
+   MS_LAST_MSG="MiSTer usa gia' $eff, che ha la precedenza su $2: i file scaricati in $2 non verrebbero visti. Scegli il dispositivo di $eff."
+   return 1
+}
+
+ms_pack_copy() {  # src dst : copy every file not yet in dst (verified) ; never deletes
+   local py
+   py=$(ms_python); [ -n "$py" ] || { echo "python non disponibile"; return 1; }
+   "$py" -c '
+import hashlib, os, sys
+src, dst, tmpn = sys.argv[1], sys.argv[2], sys.argv[3]
+def md5(p):
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+files = []
+for root, dirs, names in os.walk(src):
+    dirs[:] = [d for d in dirs if d != tmpn]
+    for n in names:
+        files.append(os.path.relpath(os.path.join(root, n), src))
+ok = skip = err = 0
+for i, rel in enumerate(sorted(files), 1):
+    s, d = os.path.join(src, rel), os.path.join(dst, rel)
+    print("@P %d Copia %d di %d: %s" % (i * 100 // max(len(files), 1), i, len(files), rel), flush=True)
+    if os.path.exists(d):
+        skip += 1
+        continue
+    t = d + ".ms_copy"
+    try:
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        with open(s, "rb") as fi, open(t, "wb") as fo:
+            for b in iter(lambda: fi.read(1 << 20), b""):
+                fo.write(b)
+            fo.flush()
+            os.fsync(fo.fileno())
+        if md5(s) != md5(t):
+            raise OSError("copia diversa dall originale")
+        os.replace(t, d)
+        ok += 1
+    except OSError as e:
+        err += 1
+        try:
+            os.unlink(t)
+        except OSError:
+            pass
+        print("ERRORE copia %s: %s" % (rel, e), flush=True)
+print("@C %d %d %d" % (ok, skip, err), flush=True)
+sys.exit(1 if err else 0)
+' "$1" "$2" "$MS_TMP_NAME" 2>>"$MS_LOG"
+}
+
+ms_neo_romsets() {  # dest : romsets.xml of Insert-Coin (old one kept as romsets.bak)
+   local d="$1" t="$1/$MS_TMP_NAME/romsets.xml.part"
+   mkdir -p "$d/$MS_TMP_NAME" || return 1
+   if ! ms_fetch "$MS_NEO_XML_URL" "$t" || ! grep -q "<romsets" "$t" || ! grep -q "</romsets>" "$t"; then
+      rm -f -- "$t"; rmdir "$d/$MS_TMP_NAME" 2>/dev/null
+      echo "romsets.xml: download non riuscito (file attuale tenuto)"
+      return 1
+   fi
+   if [ -f "$d/romsets.xml" ] && cmp -s "$t" "$d/romsets.xml"; then
+      rm -f -- "$t"; rmdir "$d/$MS_TMP_NAME" 2>/dev/null
+      echo "romsets.xml: gia' aggiornato"; return 0
+   fi
+   [ -f "$d/romsets.xml" ] && [ ! -f "$d/romsets.bak" ] && cp -p -- "$d/romsets.xml" "$d/romsets.bak"
+   mv -f -- "$t" "$d/romsets.xml" && sync
+   rmdir "$d/$MS_TMP_NAME" 2>/dev/null
+   echo "romsets.xml: aggiornato ($d/romsets.xml)"
+   ms_hist "$PK_OP" OK "$d/romsets.xml" "aggiornato"
+}
+
+# Gauge job: Neo Geo or Game & Watch files into the folder MiSTer uses.
+# MS_PACK_COPY_OK=1 allows copying the files of the folder used until now.
+ms_pack_job() { ( ms_pack_job_run "$@" ); }   # subshell: archive.org settings changed only there
+ms_pack_job_run() {  # kind
+   local kind="$1" target dest names=() name i=0 n ok=0 skip=0 fail=0 moved=0 need=0 free rc mame line failed=() cst=()
+   ms_pack_info "$kind" || exit 1
+   MS_OP="$PK_OP"
+   target=$(ms_pack_target)
+   if ! ms_target_available "$target"; then
+      echo "ERRORE: $(ms_device_name "$target") ($target) non e' montato."; ms_hist "$PK_OP" ERRORE "" "$target non montato"; exit 1
+   fi
+   dest=$(ms_pack_dest "$kind" "$target")
+   if ! ms_pack_plan "$kind" "$dest"; then echo "ERRORE: $MS_LAST_MSG"; ms_hist "$PK_OP" ERRORE "$dest" "$MS_LAST_MSG"; exit 1; fi
+   if [ -n "$MS_PACK_FROM" ] && [ "${MS_PACK_COPY_OK:-0}" != 1 ]; then
+      echo "ERRORE: $MS_PACK_FROM contiene file: vanno prima copiati in $dest (non confermato)."; exit 1
+   fi
+   mkdir -p "$dest" || { echo "ERRORE: impossibile creare $dest"; exit 1; }
+   if ! ms_write_test "$dest"; then echo "ERRORE: test di scrittura/lettura fallito su $dest"; exit 1; fi
+   if [ -n "$MS_PACK_FROM" ]; then
+      echo "Copia dei file di $MS_PACK_FROM in $dest (MiSTer usera' la nuova cartella)..."
+      while IFS= read -r line; do
+         case "$line" in
+            "@P "*) line="${line#@P }"; ms_progress $(( ${line%% *} / 4 )) "${line#* }" ;;
+            "@C "*) read -r -a cst <<< "${line#@C }"; echo "Copiati ${cst[0]}, gia' presenti ${cst[1]}, errori ${cst[2]}" ;;
+            *) echo "$line" ;;
+         esac
+      done < <(ms_pack_copy "$MS_PACK_FROM" "$dest")
+      if [ "${cst[2]:-1}" != 0 ]; then
+         echo "ERRORE: copia non completa: download annullato, nulla cancellato."
+         ms_hist "$PK_OP" ERRORE "$dest" "copia da $MS_PACK_FROM non completa"; exit 1
+      fi
+      ms_hist "$PK_OP" COPIA "$dest" "da $MS_PACK_FROM: ${cst[0]} copiati (originali non cancellati)"
+   fi
+   ms_restore_backups "$dest"
+   mapfile -t names < <(ms_pack_list "$kind")
+   n=${#names[@]}
+   [ "$n" -gt 0 ] || { echo "ERRORE: elenco $PK_TITLE non disponibile ($PK_LIST)"; exit 1; }
+   # archive.org item of this pack
+   MS_ARCHIVE_URL="$PK_URL"; MS_META_URL="$PK_META"; MS_ARCHIVE_ITEM="${PK_URL##*/}"
+   [ "$PK_ZIP" = 1 ] || MS_CFG_VERIFY_ZIP=0
+   if ms_meta_load; then echo "Metadati archive.org caricati: controllo dimensione + MD5 attivo."
+   else echo "Metadati archive.org non disponibili: solo controllo zip e rilettura."; fi
+   mame=$(ms_effective_mame_dir 2>/dev/null)
+   for name in "${names[@]}"; do
+      [ -s "$dest/$name" ] || need=$(( need + ${MS_META_SIZE[$name]:-0} ))
+   done
+   free=$(ms_free_bytes "$dest")
+   if [ -n "$free" ] && [ "$need" -gt "$free" ]; then
+      echo "ERRORE: spazio insufficiente su $dest: servono $(ms_human "$need"), liberi $(ms_human "$free")."; exit 1
+   fi
+   echo "$PK_TITLE in $dest ($n file nell'elenco Insert-Coin)"
+   for name in "${names[@]}"; do
+      i=$(( i + 1 ))
+      if [ -s "$dest/$name" ]; then skip=$(( skip + 1 )); continue; fi
+      ms_progress $(( 25 + i * 74 / n )) "$PK_TITLE $i di $n: $name\\nscaricati $ok - presenti $skip - errori $fail"
+      # Neo Geo ROMs downloaded in the mame folder by old versions: copied, verified
+      if [ "$kind" = neo ] && [ -n "$mame" ] && [ -s "$mame/$name" ] && ms_zip_ok "$mame/$name"; then
+         if cp -- "$mame/$name" "$dest/$name.ms_copy" && sync && cmp -s "$mame/$name" "$dest/$name.ms_copy" &&
+            mv -f -- "$dest/$name.ms_copy" "$dest/$name"; then
+            moved=$(( moved + 1 )); echo "$name: copiato da $mame"
+            ms_romdb_put "$dest/$name" ok "copiato da $mame" "$PK_OP"
+            continue
+         fi
+         rm -f -- "$dest/$name.ms_copy"
+      fi
+      ms_download_rom "$name" "$dest"; rc=$?
+      case $rc in
+         0) ok=$(( ok + 1 )); echo "$name: OK" ;;
+         2) skip=$(( skip + 1 )) ;;
+         *) fail=$(( fail + 1 )); failed+=("$name"); echo "$name: ERRORE: $MS_LAST_MSG" ;;
+      esac
+   done
+   [ "$kind" = neo ] && ms_neo_romsets "$dest"
+   ms_progress 100 "Fatto"; ms_progress_end
+   echo "Fine $PK_TITLE: $ok scaricati e verificati, $moved copiati dalla cartella mame, $skip gia' presenti, $fail errori."
+   [ "$fail" -gt 0 ] && echo "Non scaricati: ${failed[*]}"
+   ms_hist_run "$PK_OP" "$dest: $ok scaricati, $moved copiati, $skip presenti, $fail errori"
+   [ "$fail" -eq 0 ]
+}
+
+# ----- Main MiSTer beta ------------------------------------------------------
+ms_ic_update_main() {  # downloads, checks (ARM ELF) and installs; old one kept as MiSTer.bak
+   local dst="$MS_BASE/MiSTer" tmp="$MS_BASE/MiSTer.ms_new" hdr size
+   rm -f -- "$tmp"
+   if ! ms_fetch "$MS_MAIN_URL" "$tmp"; then rm -f -- "$tmp"; echo "Main MiSTer: download non riuscito (nulla cambiato)"; return 1; fi
+   size=$(ms_size "$tmp")
+   hdr=$(od -A n -t x1 -N 20 "$tmp" 2>/dev/null | tr -d ' \n')
+   # 7f454c46 = ELF, 01 = 32 bit, e_machine (offset 18) 28 00 = ARM
+   if [ "${hdr:0:10}" != 7f454c4601 ] || [ "${hdr:36:4}" != 2800 ] || [ "${size:-0}" -lt 500000 ]; then
+      rm -f -- "$tmp"; echo "Main MiSTer: file scaricato non valido (nulla cambiato)"
+      ms_hist MAIN ERRORE "$dst" "file non valido"; return 1
+   fi
+   chmod +x "$tmp"; sync
+   if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then rm -f -- "$tmp"; echo "Main MiSTer: gia' aggiornato"; return 0; fi
+   [ -f "$dst" ] && cp -p -- "$dst" "$dst.bak"
+   if ! mv -f -- "$tmp" "$dst"; then rm -f -- "$tmp"; echo "Main MiSTer: installazione non riuscita"; return 1; fi
+   sync
+   echo "Main MiSTer aggiornato (il precedente e' in $dst.bak). Serve un riavvio."
+   ms_hist MAIN OK "$dst" "aggiornato, precedente in MiSTer.bak"
+   : > "$MS_WORK/reboot_needed"
+   return 0
+}
+
+
+# ----- Insert-Coin files: install / update from the official list ------------
+# Same list update_all uses (downloader.ini entry [funkycochise/Insert-Coin]):
+# every file is checked by size + MD5 before it replaces the old one. Only the
+# Insert-Coin scripts are written; setup.ini / names.ini are never overwritten.
+MS_ICDB_URL="${MS_ICDB_URL:-https://raw.githubusercontent.com/funkycochise/Insert-Coin/db/db.json.zip}"
+MS_ICDB_PREFIX="${MS_ICDB_PREFIX:-https://raw.githubusercontent.com/funkycochise/Insert-Coin/}"
+
+# shellcheck disable=SC2016
+MS_ICDB_PY='import hashlib, json, os, re, sys, zipfile
+from urllib.parse import quote
+zpath, base, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+def die(msg):
+    sys.stderr.write(msg + "\n"); sys.exit(2)
+try:
+    z = zipfile.ZipFile(zpath)
+    info = z.getinfo("db.json")
+    if info.file_size > 20 * 1024 * 1024:
+        die("elenco troppo grande")
+    d = json.loads(z.read("db.json").decode("utf-8"))
+except SystemExit:
+    raise
+except Exception as e:
+    die("elenco illeggibile: %s" % e.__class__.__name__)
+if not isinstance(d, dict) or d.get("db_id") != "funkycochise/Insert-Coin":
+    die("elenco non di Insert-Coin")
+bu = d.get("base_files_url")
+url_ok = re.compile(r"[A-Za-z0-9._~/:%-]+$")
+if not isinstance(bu, str) or not bu.startswith(prefix) or not bu.endswith("/") or not url_ok.match(bu):
+    die("indirizzo dei file non ammesso")
+files = d.get("files")
+if not isinstance(files, dict) or not 1 <= len(files) <= 3000:
+    die("elenco file non valido")
+allowed_dirs = ("Scripts/#insertcoin/", "Scripts/#insertcoin_maint/")
+allowed_files = ("Scripts/update_all_insertcoin.sh", "Scripts/update_all_insertcoin_legacy.sh", "names.py")
+name_ok = re.compile(r"[A-Za-z0-9 #_.,()&+!@=~-]+$")
+rbase = os.path.realpath(base)
+out = []
+for rel in sorted(files):
+    v = files[rel]
+    parts = rel.split("/") if isinstance(rel, str) else [""]
+    if (not isinstance(v, dict) or rel.startswith("/") or "\\" in rel
+            or any(p in ("", ".", "..") or not name_ok.match(p) for p in parts)
+            or not (rel.startswith(allowed_dirs) or rel in allowed_files)):
+        die("percorso non ammesso: %r" % (rel,))
+    md5, size = v.get("hash"), v.get("size")
+    if not isinstance(md5, str) or not re.match(r"[0-9a-f]{32}$", md5):
+        die("MD5 non valido: %s" % rel)
+    if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= 50 * 1024 * 1024:
+        die("dimensione non valida: %s" % rel)
+    url = v.get("url", bu + quote(rel, safe="/"))
+    if not isinstance(url, str) or not url.startswith(prefix) or not url_ok.match(url):
+        die("indirizzo non ammesso: %s" % rel)
+    dst = os.path.join(base, rel)
+    if not os.path.realpath(dst).startswith(rbase + os.sep):
+        die("percorso fuori dalla scheda: %s" % rel)
+    if os.path.isdir(dst):
+        die("al posto del file c'\''e'\'' una cartella: %s" % rel)
+    if not os.path.exists(dst):
+        st = "NEW"
+    else:
+        h = hashlib.md5()
+        with open(dst, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        st = "SAME" if (h.hexdigest() == md5 and os.path.getsize(dst) == size) else "CHANGED"
+    out.append("%s\t%s\t%s\t%s\t%d" % (st, url, rel, md5, size))
+ts = d.get("timestamp")
+print("TS\t%s\t%d" % (ts if isinstance(ts, int) else 0, len(out)))
+print("\n".join(out))'
+
+ms_ic_say() {  # message line: the "[ nn%]" status line of the terminal is cleared first
+   if [ "${MS_GAUGE:-0}" != 1 ] && [ -t 2 ]; then printf '\r%-78s\r' '' >&2; fi
+   echo "$*"
+}
+
+ms_ic_installed() { [ -f "$MS_IC_DIR/run.sh" ] && [ -f "$MS_IC_DIR/setup.py" ] && [ -f "$MS_IC_DIR/folders/setup.sh" ]; }
+
+ms_ic_prepare() {  # setup.ini and names.ini: created when missing, missing keys added, values kept
+   local py
+   [ -d "$MS_IC_DIR" ] || return 1
+   ms_ic_set || return 1
+   py=$(ms_python); [ -n "$py" ] || return 1
+   [ -f "$MS_IC_DIR/names.py" ] || return 0
+   ( cd "$MS_IC_DIR" && "$py" -c 'import sys; sys.path.insert(0, "."); import names; names.ensure_names()' ) >/dev/null 2>>"$MS_LOG" ||
+      { MS_LAST_MSG="names.ini non creato"; return 1; }
+   sync
+   return 0
+}
+
+ms_ic_install() {  # official Insert-Coin files: only new or changed ones ; 0 = everything up to date
+   local py w="$MS_WORK/icinst" st url rel md5 size dst tmp ts total todo=0 i=0 new=0 upd=0 nsame=0 fail=0 bk
+   mkdir -p "$w" || return 1
+   py=$(ms_python); [ -n "$py" ] || { echo "Python non trovato: impossibile leggere l'elenco di Insert-Coin."; return 1; }
+   rm -f -- "$w/db.json.zip" "$w/plan.tsv" "$w/plan.err"
+   ms_progress 2 "Scarico l'elenco ufficiale dei file di Insert-Coin..."
+   if ! ms_fetch "$MS_ICDB_URL" "$w/db.json.zip"; then
+      ms_ic_say "Elenco di Insert-Coin non scaricato (connessione internet?). Nulla e' stato cambiato."
+      ms_hist ICINSTALL ERRORE "$MS_ICDB_URL" "elenco non scaricato"; return 1
+   fi
+   if ! "$py" -c "$MS_ICDB_PY" "$w/db.json.zip" "$MS_BASE" "$MS_ICDB_PREFIX" > "$w/plan.tsv" 2> "$w/plan.err"; then
+      ms_ic_say "Elenco di Insert-Coin rifiutato: $(head -c 200 "$w/plan.err"). Nulla e' stato cambiato."
+      ms_hist ICINSTALL ERRORE "$MS_ICDB_URL" "elenco rifiutato"; return 1
+   fi
+   IFS=$'\t' read -r _ ts total < "$w/plan.tsv"
+   todo=$(awk -F '\t' 'NR > 1 && $1 != "SAME"' "$w/plan.tsv" | wc -l | tr -d ' ')
+   bk="$w/backup_$(date +%Y%m%d_%H%M%S)"
+   while IFS=$'\t' read -r st url rel md5 size; do
+      [ -n "$rel" ] || continue
+      if [ "$st" = SAME ]; then nsame=$(( nsame + 1 )); continue; fi
+      i=$(( i + 1 ))
+      ms_progress $(( 5 + i * 90 / (todo > 0 ? todo : 1) )) "Insert-Coin: file $i di $todo\\n$rel"
+      dst="$MS_BASE/$rel"; tmp="$dst.ms_new"
+      mkdir -p -- "${dst%/*}" || { fail=$(( fail + 1 )); ms_ic_say "ERRORE cartella: $rel"; continue; }
+      if [ "$size" = 0 ]; then
+         : > "$tmp"
+      elif ! ms_fetch "$url" "$tmp"; then
+         rm -f -- "$tmp"; fail=$(( fail + 1 )); ms_ic_say "ERRORE download: $rel"; ms_hist ICINSTALL ERRORE "$dst" "download"; continue
+      fi
+      if [ "$(ms_size "$tmp")" != "$size" ] || [ "$(ms_md5 "$tmp")" != "$md5" ]; then
+         rm -f -- "$tmp"; fail=$(( fail + 1 )); ms_ic_say "ERRORE controllo MD5: $rel (file scartato)"; ms_hist ICINSTALL ERRORE "$dst" "MD5 diverso"; continue
+      fi
+      if [ "$st" = CHANGED ] && [ -f "$dst" ]; then
+         mkdir -p -- "$bk/${rel%/*}" 2>/dev/null; [ "${rel%/*}" = "$rel" ] && mkdir -p -- "$bk"
+         cp -p -- "$dst" "$bk/$rel" 2>/dev/null
+      fi
+      if mv -f -- "$tmp" "$dst"; then
+         if [ "$st" = NEW ]; then new=$(( new + 1 )); ms_ic_say "NUOVO: $rel"; else upd=$(( upd + 1 )); ms_ic_say "AGGIORNATO: $rel"; fi
+      else
+         rm -f -- "$tmp"; fail=$(( fail + 1 )); ms_ic_say "ERRORE scrittura: $rel"
+      fi
+   done < <(tail -n +2 "$w/plan.tsv")
+   sync
+   ms_progress 97 "Insert-Coin: impostazioni (setup.ini, names.ini)..."
+   if ms_ic_installed && ! ms_ic_prepare; then ms_ic_say "Attenzione: setup.ini / names.ini non preparati ($MS_LAST_MSG)."; fail=$(( fail + 1 )); fi
+   [ "$fail" -eq 0 ] && printf 'timestamp=%s\nfiles=%s\n' "$ts" "$total" > "$MS_WORK/insertcoin_installed.txt"
+   ms_progress 100 "Insert-Coin: fatto"; ms_progress_end
+   echo "File di Insert-Coin: elenco ufficiale di $total file."
+   echo "Risultato: $new nuovi, $upd aggiornati, $nsame gia' a posto, $fail errori."
+   [ -d "$bk" ] && echo "Le versioni precedenti dei file aggiornati sono in $bk"
+   ms_hist_run ICINSTALL "$new nuovi, $upd aggiornati, $nsame uguali, $fail errori"
+   [ "$fail" -eq 0 ] && ms_ic_installed
+}
+
+ms_ic_install_ui() {  # menu: install / update the Insert-Coin files, then show what was done
+   local rc
+   ms_run_gauge "Installa / aggiorna Insert-Coin" ms_ic_install; rc=$?
+   ms_show_output "File di Insert-Coin: esito"
+   return "$rc"
+}
+
+# ----- full update -----------------------------------------------------------
+ms_ic_run_upstream() {  # runs Insert-Coin's run.sh with the ROM options off ; output to the terminal + log
+   local rc
+   [ -x "$MS_IC_DIR/run.sh" ] || [ -f "$MS_IC_DIR/run.sh" ] || { echo "run.sh di Insert-Coin non trovato in $MS_IC_DIR"; return 1; }
+   ms_ic_recover
+   ms_ic_prepare || { echo "ERRORE: ${MS_LAST_MSG:-setup.ini non pronto}"; return 1; }
+   cp -p -- "$MS_IC_INI" "$MS_IC_INI.ms_orig" || return 1
+   sync
+   trap 'ms_ic_recover' INT TERM HUP
+   if ! ms_ic_set mame_rom=0 gnw_rom=0 main_mister=0; then
+      ms_ic_recover; trap - INT TERM HUP; echo "ERRORE: $MS_LAST_MSG"; return 1
+   fi
+   ( cd "$MS_IC_DIR" && bash ./run.sh ) 2>&1 | tee "$MS_WORK/insertcoin_run.log"
+   rc=${PIPESTATUS[0]}
+   ms_ic_recover
+   trap - INT TERM HUP
+   ms_hist INSERTCOIN "$([ "$rc" = 0 ] && echo OK || echo ERRORE)" "$MS_IC_DIR/run.sh" "uscita $rc"
+   return "$rc"
+}
+
+ms_ic_update() {  # non interactive: run.sh + our downloads ; MS_WORK/reboot_needed when needed
+   local r=0 mame neo gnw main
+   mkdir -p "$MS_WORK"; rm -f -- "$MS_WORK/reboot_needed"
+   ms_ic_recover
+   mame=$(ms_ic_get mame_rom); neo=$(ms_ic_get neo_rom); gnw=$(ms_ic_get gnw_rom); main=$(ms_ic_get main_mister)
+   echo "=== File di Insert-Coin (elenco ufficiale) ==="
+   if ! ms_ic_install; then
+      ms_ic_installed || { echo "Insert-Coin non installato: aggiornamento annullato."; return 1; }
+      r=1; echo "Proseguo con i file di Insert-Coin gia' installati."
+   fi
+   echo; echo "=== Aggiornamento Insert-Coin (run.sh) ==="
+   ms_ic_run_upstream || { r=1; echo "run.sh di Insert-Coin terminato con errori."; }
+   if [ "$mame" = 1 ]; then echo; echo "=== ROM MAME ==="; ms_download_all || r=1; fi
+   if [ "$neo" = 1 ]; then echo; echo "=== ROM Neo Geo ==="; ms_pack_job neo || r=1; fi
+   if [ "$gnw" = 1 ]; then echo; echo "=== Game & Watch ==="; ms_pack_job gnw || r=1; fi
+   if [ "$main" = 1 ]; then echo; echo "=== Main MiSTer beta ==="; ms_ic_update_main || r=1; fi
+   ms_hist_run INSERTCOIN "aggiornamento completo: $([ $r = 0 ] && echo ok || echo con errori)"
+   return $r
+}
+
+# =============================================================================
+#  CRT settings (VGA output of the menu: scripts / console)
+#  Main_MiSTer: fb_terminal=2 with no vga_scaler and no direct_video gives a
+#  console of 640x240 (menu_pal=1: 288; forced_scandoubler=1: x2) with an
+#  8 (or 16) pixel font: big, progressive text on a CRT. The settings are
+#  written in a marked [Menu] block at the end of MiSTer.ini (menu core only:
+#  cores and games are not touched).
+# =============================================================================
+MS_MISTER_INI="${MS_MISTER_INI:-$MS_BASE/MiSTer.ini}"
+MS_CMD_FIFO="${MS_CMD_FIFO:-/dev/MiSTer_cmd}"
+MS_FB_MODE="${MS_FB_MODE:-/sys/module/MiSTer_fb/parameters/mode}"
+MS_FONT_DIR="${MS_FONT_DIR:-/usr/share/consolefonts}"
+MS_SETFONT="${MS_SETFONT:-setfont}"
+MS_MENU_RBF="${MS_MENU_RBF:-$MS_BASE/menu.rbf}"
+MS_CRT_WAIT="${MS_CRT_WAIT:-60}"     # seconds to reopen the script after a menu restart
+MS_CRT_TEST="${MS_CRT_TEST:-10}"     # seconds to confirm a setting
+MS_CRT_B1="; >>> insertcoin_mame_storage: impostazioni CRT (modificare dal menu dello script)"
+MS_CRT_B2="; <<< insertcoin_mame_storage: fine impostazioni CRT"
+
+# id fb_terminal menu_pal forced_scandoubler width height label
+MS_CRT_PRESETS='15n 2 0 0 640 240 15 kHz NTSC 60 Hz - 640x240p, testo 80x30 (consigliata)
+15p 2 1 0 640 288 15 kHz PAL 50 Hz - 640x288p (non piu offerta: rompe la grafica)
+31n 2 0 1 640 480 31 kHz VGA 60 Hz - 640x480p, testo 80x30
+31p 2 1 1 640 576 31 kHz VGA 50 Hz - 640x576p (non piu offerta: rompe la grafica)'
+
+ms_crt_preset() {  # id -> sets CR_FBT CR_PAL CR_SD CR_W CR_H CR_LABEL
+   local line
+   line=$(awk -v i="$1" '$1 == i' <<< "$MS_CRT_PRESETS")
+   [ -n "$line" ] || return 1
+   read -r _ CR_FBT CR_PAL CR_SD CR_W CR_H CR_LABEL <<< "$line"
+}
+
+# Values the menu core gets now: [MiSTer] then [Menu] sections, in file order
+ms_crt_current() {  # -> "fb_terminal menu_pal forced_scandoubler vga_scaler direct_video"
+   local py
+   py=$(ms_python); [ -n "$py" ] || { echo "1 0 0 0 0"; return 0; }
+   "$py" -c '
+import sys
+v = {"fb_terminal": "1", "menu_pal": "0", "forced_scandoubler": "0", "vga_scaler": "0", "direct_video": "0"}
+on = False
+try:
+    data = open(sys.argv[1], "rb").read().decode("latin-1")
+except OSError:
+    data = ""
+for line in data.splitlines():
+    s = line.strip()
+    if s.startswith("["):
+        name = s[1:].split("]", 1)[0].strip().lower()
+        on = name in ("mister", "menu")
+        continue
+    if not on or "=" not in s or s.startswith(";") or s.startswith("#"):
+        continue
+    k, val = s.split("=", 1)
+    k = k.strip().lower()
+    val = val.split(";", 1)[0].split("#", 1)[0].strip()
+    if k in v and val.isdigit():
+        v[k] = val
+print(v["fb_terminal"], v["menu_pal"], v["forced_scandoubler"], v["vga_scaler"], v["direct_video"])
+' "$MS_MISTER_INI" 2>>"$MS_LOG"
+}
+
+ms_crt_active() {  # -> id of the preset in use, "off" when our block is absent
+   local fbt pal sd id
+   if ! grep -qF -- "$MS_CRT_B1" "$MS_MISTER_INI" 2>/dev/null; then echo off; return 0; fi
+   read -r fbt pal sd _ _ <<< "$(ms_crt_current)"
+   for id in 15n 15p 31n 31p; do
+      ms_crt_preset "$id"
+      [ "$fbt $pal $sd" = "$CR_FBT $CR_PAL $CR_SD" ] && { echo "$id"; return 0; }
+   done
+   echo custom
+}
+
+# Writes (or removes, id=off) our block at the end of MiSTer.ini, atomically.
+# The very first original is kept as MiSTer.ini.ms_crt_orig.
+ms_crt_write() {  # id
+   local py
+   if [ "$1" != off ]; then ms_crt_preset "$1" || { MS_LAST_MSG="impostazione sconosciuta"; return 1; }; fi
+   py=$(ms_python); [ -n "$py" ] || { MS_LAST_MSG="python non disponibile"; return 1; }
+   [ -f "$MS_MISTER_INI" ] && [ ! -f "$MS_MISTER_INI.ms_crt_orig" ] && cp -p -- "$MS_MISTER_INI" "$MS_MISTER_INI.ms_crt_orig"
+   if ! "$py" -c '
+import os, sys
+ini, b1, b2, mode = sys.argv[1:5]
+try:
+    data = open(ini, "rb").read().decode("latin-1")
+except FileNotFoundError:
+    data = ""
+nl = "\r\n" if "\r\n" in data else "\n"
+out, skip = [], False
+for line in data.splitlines():
+    if line.strip() == b1:
+        skip = True
+        continue
+    if skip:
+        if line.strip() == b2:
+            skip = False
+        continue
+    out.append(line)
+while out and not out[-1].strip():
+    out.pop()
+if mode != "off":
+    fbt, pal, sd = sys.argv[5:8]
+    out += ["", b1, "[Menu]", "fb_terminal=" + fbt, "menu_pal=" + pal, "forced_scandoubler=" + sd, b2]
+text = nl.join(out) + (nl if out else "")
+tmp = ini + ".ms_tmp"
+with open(tmp, "wb") as f:
+    f.write(text.encode("latin-1"))
+    f.flush()
+    os.fsync(f.fileno())
+if open(tmp, "rb").read() != text.encode("latin-1"):
+    sys.exit("read back")
+os.replace(tmp, ini)
+' "$MS_MISTER_INI" "$MS_CRT_B1" "$MS_CRT_B2" "$1" "${CR_FBT:-}" "${CR_PAL:-}" "${CR_SD:-}" 2>>"$MS_LOG"; then
+      rm -f -- "$MS_MISTER_INI.ms_tmp"; MS_LAST_MSG="scrittura di MiSTer.ini non riuscita"; return 1
+   fi
+   sync
+   ms_log "CRT: MiSTer.ini set to $1"
+   ms_hist CRT OK "$MS_MISTER_INI" "impostazione $1"
+   return 0
+}
+
+ms_crt_cmd() {  # text -> MiSTer command fifo (never blocks)
+   [ -e "$MS_CMD_FIFO" ] || return 1
+   printf '%s\n' "$1" | timeout 3 tee -a -- "$MS_CMD_FIFO" > /dev/null 2>&1
+}
+
+ms_crt_font() {  # height -> console font like Main_MiSTer (8 below 400 lines, else 16)
+   local f=16 i
+   [ "$1" -lt 400 ] && f=08
+   for i in 1 2; do
+      "$MS_SETFONT" -C "/dev/tty$i" "$MS_FONT_DIR/lat1-$f.psfu.gz" >/dev/null 2>&1
+   done
+   return 0
+}
+
+ms_crt_fb_size() {  # -> "width height" of the Linux frame buffer now
+   local fmt rb w h
+   read -r fmt rb w h _ 2>/dev/null < "$MS_FB_MODE" || return 1
+   case "$fmt$rb$w$h" in ""|*[!0-9]*) return 1 ;; esac
+   echo "$w $h"
+}
+
+ms_crt_preview() {  # width height : live change of the console size
+   ms_crt_cmd "fb_cmd1 8888 1 $1 $2" || return 1
+   ms_crt_font "$2"
+   sleep 0.5
+   return 0
+}
+
+ms_crt_needs_restart() {  # id -> 0 when the video timing of the menu changes
+   local pal sd
+   read -r _ pal sd _ _ <<< "$(ms_crt_current)"
+   if [ "$1" = off ]; then
+      [ "$(ms_crt_active)" = off ] && return 1
+      local tmp="$MS_WORK/crt_check.ini"
+      awk -v b1="$MS_CRT_B1" -v b2="$MS_CRT_B2" '$0 == b1 { s = 1; next } s && $0 == b2 { s = 0; next } !s' "$MS_MISTER_INI" > "$tmp"
+      local npal nsd
+      read -r _ npal nsd _ _ <<< "$(MS_MISTER_INI=$tmp ms_crt_current)"
+      rm -f -- "$tmp"
+      [ "$pal $sd" != "$npal $nsd" ]
+      return
+   fi
+   ms_crt_preset "$1"
+   [ "$pal $sd" != "$CR_PAL $CR_SD" ]
+}
+
+# ----- change with a menu restart: automatic return unless confirmed ---------
+ms_crt_pending() { [ -f "$MS_WORK/crt_pending" ]; }
+
+ms_crt_restore_prev() {  # back to the MiSTer.ini saved before the test
+   [ -f "$MS_WORK/crt_prev.ini" ] || { rm -f -- "$MS_WORK/crt_pending"; return 1; }
+   cp -p -- "$MS_WORK/crt_prev.ini" "$MS_MISTER_INI.ms_tmp" && mv -f -- "$MS_MISTER_INI.ms_tmp" "$MS_MISTER_INI"
+   sync
+   rm -f -- "$MS_WORK/crt_pending"
+   ms_hist CRT RIPRISTINO "$MS_MISTER_INI" "impostazione CRT non confermata: tornato tutto com'era"
+   return 0
+}
+
+ms_crt_start_restart_test() {  # id : saves, starts the watchdog, restarts the menu
+   mkdir -p "$MS_WORK" || return 1
+   if [ -f "$MS_MISTER_INI" ]; then cp -p -- "$MS_MISTER_INI" "$MS_WORK/crt_prev.ini" || return 1
+   else : > "$MS_WORK/crt_prev.ini"; fi
+   ms_crt_write "$1" || return 1
+   echo "$1 $(( $(date +%s) + MS_CRT_WAIT ))" > "$MS_WORK/crt_pending"; sync
+   # watchdog, independent from this script (the menu restart may stop it)
+   # shellcheck disable=SC2016
+   setsid nohup bash -c '
+      sleep "$1"
+      if [ -f "$2/crt_pending" ]; then
+         cp -p -- "$2/crt_prev.ini" "$3.ms_tmp" && mv -f -- "$3.ms_tmp" "$3"; sync
+         rm -f -- "$2/crt_pending"
+         printf "%s\tCRT\tRIPRISTINO\t%s\t%s\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$3" "non confermata entro il tempo: tornato tutto com era" >> "$2/history.log"
+         [ -e "$4" ] && printf "load_core %s\n" "$5" | timeout 3 tee -a -- "$4" > /dev/null
+      fi' _ "$MS_CRT_WAIT" "$MS_WORK" "$MS_MISTER_INI" "$MS_CMD_FIFO" "$MS_MENU_RBF" > /dev/null 2>&1 < /dev/null &
+   ms_crt_cmd "load_core $MS_MENU_RBF"
+   return 0
+}
+
+# At start: a test waiting for confirmation (menu restarted with the new setting)
+ms_crt_check_pending() {
+   local id dl now
+   ms_crt_pending || return 0
+   read -r id dl < "$MS_WORK/crt_pending"
+   now=$(date +%s)
+   if [ -z "$dl" ] || [ "$now" -gt "$dl" ]; then ms_crt_restore_prev; return 0; fi
+   ms_crt_preset "$id" 2>/dev/null
+   if ms_crt_ask_keep "${CR_LABEL:-$id}"; then
+      rm -f -- "$MS_WORK/crt_pending" "$MS_WORK/crt_prev.ini"
+      ms_hist CRT CONFERMATA "$MS_MISTER_INI" "impostazione $id"
+   else
+      ms_crt_restore_prev
+      ms_crt_cmd "load_core $MS_MENU_RBF"
+   fi
+}
+
+ms_crt_ask_keep() {  # label -> 0 only when confirmed within MS_CRT_TEST seconds
+   local a
+   if ms_have_dialog; then
+      dialog --title "Impostazioni CRT: prova" --timeout "$MS_CRT_TEST" --defaultno --yes-label "Tieni" --no-label "Annulla" \
+         --yesno "Nuova impostazione:\n$1\n\nSi vede bene? Scegli \"Tieni\" entro $MS_CRT_TEST secondi per salvarla.\nSe non fai nulla tutto torna come prima." 12 74
+      return $?
+   fi
+   echo; echo "Nuova impostazione: $1"
+   read -r -t "$MS_CRT_TEST" -p "Si vede bene? Scrivi s e INVIO entro $MS_CRT_TEST secondi per tenerla: " a || return 1
+   case "$a" in s|S|si|SI) return 0 ;; *) return 1 ;; esac
+}
+
+# ----- menu ------------------------------------------------------------------
+ms_crt_label() {  # id -> text
+   case "$1" in
+      off) echo "Disattivata (console come su HDMI)" ;;
+      custom) echo "Personalizzata (valori nel blocco CRT di MiSTer.ini)" ;;
+      *) ms_crt_preset "$1" && echo "$CR_LABEL" ;;
+   esac
+}
+
+ms_crt_apply_ui() {  # id
+   local id="$1" vs dv old ow oh
+   read -r _ _ _ vs dv <<< "$(ms_crt_current)"
+   if [ "$id" != off ] && { [ "$vs" != 0 ] || [ "$dv" != 0 ]; }; then
+      ms_ui_msg "Impostazioni CRT" "In MiSTer.ini e' attivo vga_scaler=$vs / direct_video=$dv:\nl'uscita VGA copia quella HDMI e la console CRT di MiSTer non si puo' usare.\nPer usare queste impostazioni metti vga_scaler=0 e direct_video=0."
+      return 1
+   fi
+   case "$id" in
+      31*) ms_ui_yesno_no "Impostazioni CRT" "ATTENZIONE: 31 kHz e' per monitor VGA.\nUn televisore o un monitor arcade solo 15 kHz non lo visualizza e i CRT piu' vecchi possono soffrirne.\n\nIl tuo schermo accetta 31 kHz?" || return 1 ;;
+   esac
+   if ms_crt_needs_restart "$id"; then
+      ms_ui_yesno "Impostazioni CRT" "Questa scelta cambia la frequenza video del menu:\nil menu di MiSTer si riavvia con la nuova impostazione.\n\nSe lo schermo si vede bene riapri questo script entro $MS_CRT_WAIT secondi e conferma con \"Tieni\".\nSe non lo fai, dopo $MS_CRT_WAIT secondi tutto torna da solo come prima.\n\nProcedo?" || return 1
+      if ! ms_crt_start_restart_test "$id"; then ms_ui_msg "Impostazioni CRT" "Errore: $MS_LAST_MSG"; return 1; fi
+      clear 2>/dev/null
+      echo "Riavvio del menu con: $(ms_crt_label "$id")"
+      echo "Riapri lo script entro $MS_CRT_WAIT secondi per confermare."
+      sleep 3
+      return 0
+   fi
+   if [ "$id" = off ]; then
+      ms_ui_yesno "Impostazioni CRT" "Togliere le impostazioni CRT da MiSTer.ini?\nLa console tornera' come su HDMI dal prossimo avvio del menu." || return 1
+      ms_crt_write off || { ms_ui_msg "Impostazioni CRT" "Errore: $MS_LAST_MSG"; return 1; }
+      ms_ui_msg "Impostazioni CRT" "Impostazioni CRT tolte. Valgono dal prossimo avvio del menu."
+      return 0
+   fi
+   ms_crt_preset "$id"
+   old=$(ms_crt_fb_size)
+   if [ -z "$old" ] || ! ms_crt_preview "$CR_W" "$CR_H"; then
+      ms_ui_yesno_no "Impostazioni CRT" "Prova dal vivo non disponibile (MiSTer non risponde ai comandi video).\nSalvare comunque \"$CR_LABEL\"? Vale dal prossimo avvio del menu." || return 1
+      ms_crt_write "$id" || { ms_ui_msg "Impostazioni CRT" "Errore: $MS_LAST_MSG"; return 1; }
+      return 0
+   fi
+   if ms_crt_ask_keep "$CR_LABEL"; then
+      if ms_crt_write "$id"; then
+         ms_ui_msg "Impostazioni CRT" "Salvata: $CR_LABEL\n(blocco [Menu] in fondo a MiSTer.ini: vale solo per il menu e gli script, non per i core)."
+         return 0
+      fi
+      ms_ui_msg "Impostazioni CRT" "Errore: $MS_LAST_MSG"
+   fi
+   read -r ow oh <<< "$old"
+   ms_crt_preview "$ow" "$oh"
+   ms_hist CRT ANNULLATA "$MS_MISTER_INI" "prova $id non confermata: nulla cambiato"
+   ms_ui_msg "Impostazioni CRT" "Nessuna modifica: tutto e' tornato come prima."
+   return 1
+}
+
+ms_menu_crt() {
+   local c cur
+   ms_crt_check_pending
+   while true; do
+      cur=$(ms_crt_active)
+      c=$(ms_ui_menu "Impostazioni CRT (uscita VGA)" "Testo grande e progressivo sul CRT per menu e script (HDMI: stessa risoluzione video, testo piu' grande).\nAttuale: $(ms_crt_label "$cur")\nOgni scelta si prova per $MS_CRT_TEST secondi: senza conferma tutto torna come prima.\nLe modalita' PAL 50 Hz (288 e 576 righe) non sono offerte: sul MiSTer rompono la grafica." \
+         15n "$(ms_crt_label 15n)" \
+         31n "$(ms_crt_label 31n)" \
+         off "Disattiva (come prima, console come su HDMI)" \
+         0 "Indietro") || break
+      case "$c" in
+         0) break ;;
+         *) ms_crt_apply_ui "$c" ;;
+      esac
+   done
+}
+
+# =============================================================================
 #  User interface (dialog when available, plain text otherwise)
 # =============================================================================
 MS_TITLE="Insert-Coin - ROM MAME"
@@ -1687,7 +2719,9 @@ ms_ui_yesno() {
 }
 
 ms_ui_text() {  # title file
-   if ms_have_dialog; then dialog --title "$1" --textbox "$2" 22 76
+   if ms_have_dialog; then
+      expand -t 8 -- "$2" 2>/dev/null | fold -s -w 72 > "$MS_WORK/.view72" 2>/dev/null || cp -- "$2" "$MS_WORK/.view72"
+      dialog --title "$1" --textbox "$MS_WORK/.view72" 22 76; rm -f -- "$MS_WORK/.view72"
    else echo; echo "== $1 =="; cat "$2"; read -r -p "Premi INVIO per continuare..." _; fi
 }
 
@@ -1751,7 +2785,7 @@ ms_show_output() {  # title : show the output of the last ms_run_gauge job
    local f="$MS_WORK/last_run.txt"
    ms_have_dialog || { ms_pause; return 0; }
    [ -s "$f" ] || return 0
-   sed 's/\x1b\[[0-9;]*m//g' "$f" | tail -n 400 > "$f.view"
+   ms_strip_ansi "$f" | tail -n 400 > "$f.view"
    ms_ui_text "$1" "$f.view"
 }
 
@@ -1946,6 +2980,170 @@ ms_menu_history() {
    done
 }
 
+# ----- Insert-Coin setup menu ------------------------------------------------
+ms_ui_checklist() {  # title text section -> saves the chosen options of that section
+   local title="$1" text="$2" sec="$3" s k d label args=() out rc pairs=() on i
+   while read -r s k d label; do
+      [ "$k" = dualsdram ] && continue
+      on=off; [ "$(ms_ic_get "$k")" = 1 ] && on=on
+      args+=("$k" "$label" "$on")
+   done < <(ms_ic_keys "$sec")
+   if ms_have_dialog; then
+      out=$(dialog --title "$title" --separate-output --checklist "$text\n(SPAZIO = attiva/disattiva, INVIO = salva)" 22 76 14 "${args[@]}" 2>&1 1>&3); rc=$?
+      [ $rc -eq 0 ] || return 1
+   else
+      local a sel=" "
+      echo; echo "== $title =="; echo -e "$text"
+      for (( i = 0; i < ${#args[@]}; i += 3 )); do
+         [ "${args[i+2]}" = on ] && sel+="${args[i]} "
+      done
+      while true; do
+         for (( i = 0; i < ${#args[@]}; i += 3 )); do
+            case "$sel" in *" ${args[i]} "*) on="X" ;; *) on=" " ;; esac
+            echo "  $(( i / 3 + 1 ))) [$on] ${args[i+1]}"
+         done
+         read -r -p "Numero da cambiare, S = salva, INVIO = annulla: " a
+         case "$a" in
+            "") return 1 ;;
+            s|S) break ;;
+            *[!0-9]*) continue ;;
+         esac
+         i=$(( (a - 1) * 3 ))
+         [ "$a" -ge 1 ] && [ "$i" -lt "${#args[@]}" ] || continue
+         case "$sel" in *" ${args[i]} "*) sel="${sel/ ${args[i]} / }" ;; *) sel+="${args[i]} " ;; esac
+      done
+      out=$(for k in $sel; do echo "$k"; done)
+   fi
+   for (( i = 0; i < ${#args[@]}; i += 3 )); do
+      if grep -qx -- "${args[i]}" <<< "$out"; then pairs+=("${args[i]}=1"); else pairs+=("${args[i]}=0"); fi
+   done
+   ms_ic_set "${pairs[@]}" || { ms_ui_msg "$MS_TITLE" "Errore: $MS_LAST_MSG"; return 1; }
+   return 0
+}
+
+ms_nl() { ms_strip_ansi "$1" | awk '{ printf "%s%s", (NR > 1 ? "\\n" : ""), $0 }'; }   # file -> one line with \n (dialog)
+
+ms_ic_sdram_label() { case "$1" in 1) echo "Dual SDRAM" ;; 2) echo "Single e Dual" ;; *) echo "Single SDRAM" ;; esac; }
+
+ms_ic_summary() {  # what the update will do
+   local s k d label
+   echo "Cosa verra' fatto:"
+   while read -r s k d label; do
+      [ "$k" = dualsdram ] && continue
+      [ "$(ms_ic_get "$k")" = 1 ] && echo " - $label"
+   done < <(ms_ic_keys update)
+   echo " - Core: $(ms_ic_sdram_label "$(ms_ic_get dualsdram)")"
+   echo
+   echo "ROM MAME in: $(ms_dest_dir)"
+   echo "Neo Geo in: $(ms_pack_dest neo)"
+   echo "Game & Watch in: $(ms_pack_dest gnw)"
+}
+
+ms_menu_pack_target() {
+   local items=() u cur
+   cur=$(ms_pack_target)
+   items+=(same "Come le ROM MAME ($(ms_device_name "$MS_CFG_TARGET"))")
+   items+=("$MS_BASE" "micro SD ($MS_BASE/games)")
+   while IFS= read -r u; do items+=("$u" "$(ms_device_name "$u") ($u/games)"); done < <(ms_list_usb)
+   u=$(ms_ui_menu "Neo Geo e Game & Watch" "Dove salvare le ROM Neo Geo e i Game & Watch.\nAttuale: $(ms_device_name "$cur") ($cur)\n\nMiSTer usa la prima cartella NEOGEO / Game And Watch che trova (prima USB, poi SD): se cambi dispositivo i file gia' presenti vengono copiati, mai cancellati." "${items[@]}") || return 0
+   [ "$u" = same ] && u=""
+   MS_CFG_PACK_TARGET="$u"
+   ms_config_save || ms_ui_msg "$MS_TITLE" "Errore nel salvataggio delle impostazioni."
+}
+
+ms_ic_pack_ui() {  # kind : asks for the copy when needed, then runs the job
+   local dest
+   ms_pack_info "$1"
+   dest=$(ms_pack_dest "$1")
+   if ! ms_pack_plan "$1" "$dest"; then ms_ui_msg "$PK_TITLE" "$MS_LAST_MSG"; return 1; fi
+   MS_PACK_COPY_OK=0
+   if [ -n "$MS_PACK_FROM" ]; then
+      ms_ui_yesno "$PK_TITLE" "Creando $dest MiSTer usera' questa cartella al posto di\n$MS_PACK_FROM\n\nPer non perdere nulla (BIOS, romsets.xml, giochi) i file di $MS_PACK_FROM vengono prima copiati e verificati in $dest. Gli originali NON vengono cancellati.\n\nProcedo?" || return 1
+      MS_PACK_COPY_OK=1
+   fi
+   ms_run_gauge "Download $PK_TITLE" ms_pack_job "$1"
+   local rc=$?
+   ms_show_output "Esito $PK_TITLE"
+   return $rc
+}
+
+ms_ic_run_ui() {
+   local r=0 mame neo gnw main
+   [ -f "$MS_IC_DIR/run.sh" ] || { ms_ui_msg "$MS_TITLE" "Insert-Coin non trovato in $MS_IC_DIR (manca run.sh)."; return 1; }
+   ms_ic_summary > "$MS_WORK/ic_summary.txt"
+   ms_ui_yesno "Avvia aggiornamento Insert-Coin" "$(ms_nl "$MS_WORK/ic_summary.txt")\n\nProcedo?" || return 0
+   if ! ms_run_gauge "File di Insert-Coin (ultima versione ufficiale)" ms_ic_install; then
+      ms_show_output "File di Insert-Coin: esito"
+      if ! ms_ic_installed || ! ms_ui_yesno "$MS_TITLE" "Aggiornamento dei file di Insert-Coin non riuscito.\nProseguo con la versione gia' installata?"; then
+         return 1
+      fi
+      r=1
+   fi
+   mame=$(ms_ic_get mame_rom); neo=$(ms_ic_get neo_rom); gnw=$(ms_ic_get gnw_rom); main=$(ms_ic_get main_mister)
+   rm -f -- "$MS_WORK/reboot_needed"
+   clear 2>/dev/null
+   echo "== Aggiornamento Insert-Coin (run.sh) =="
+   ms_ic_run_upstream || r=1
+   if ms_have_dialog; then read -r -t 15 -p "Premi INVIO per continuare (prosegue da solo fra 15 s)..." _; echo; fi
+   if [ "$mame" = 1 ]; then ms_run_gauge "Download ROM MAME" ms_download_all || r=1; ms_show_output "Esito ROM MAME"; fi
+   if [ "$neo" = 1 ]; then ms_ic_pack_ui neo || r=1; fi
+   if [ "$gnw" = 1 ]; then ms_ic_pack_ui gnw || r=1; fi
+   if [ "$main" = 1 ]; then
+      ms_ic_update_main > "$MS_WORK/last_run.txt" 2>&1 || r=1
+      ms_ui_msg "Main MiSTer beta" "$(ms_nl "$MS_WORK/last_run.txt")"
+   fi
+   ms_hist_run INSERTCOIN "aggiornamento completo: $([ $r = 0 ] && echo ok || echo con errori)"
+   if [ -f "$MS_WORK/reboot_needed" ]; then
+      if ms_ui_yesno "$MS_TITLE" "Il Main MiSTer e' stato aggiornato: serve un riavvio.\nRiavviare adesso?"; then
+         rm -f -- "$MS_WORK/reboot_needed"; sync; $MS_REBOOT_CMD
+      fi
+   else
+      ms_ui_msg "$MS_TITLE" "Aggiornamento Insert-Coin finito $([ $r = 0 ] && echo "senza errori" || echo "con errori: vedi Storico, errori e registro").\nRegistro di run.sh: $MS_WORK/insertcoin_run.log"
+   fi
+   return $r
+}
+
+ms_menu_insertcoin() {
+   local c v
+   ms_ic_recover
+   if ! ms_ic_installed; then
+      ms_ui_yesno "$MS_TITLE" "Insert-Coin non e' installato in $MS_IC_DIR.\nLo installo adesso? Scarico l'ultima versione ufficiale (lo stesso elenco di update_all)." || return 1
+      ms_ic_install_ui || return 1
+   fi
+   while true; do
+      c=$(ms_ui_menu "Insert-Coin: setup e aggiornamento" "Le scelte vengono salvate in setup.ini di Insert-Coin.\nLe ROM (MAME, Neo Geo, Game & Watch) vanno nella cartella che MiSTer usa davvero (SD o USB)." \
+         1 "Cosa aggiornare (MRA, core, ROM, Main beta)" \
+         2 "Core: $(ms_ic_sdram_label "$(ms_ic_get dualsdram)")" \
+         3 "Core console da aggiornare" \
+         4 "Pulizia" \
+         5 "Cartelle e categorie del menu" \
+         6 "Neo Geo e Game & Watch su: $(ms_device_name "$(ms_pack_target)")" \
+         7 "Ripristina i valori predefiniti di Insert-Coin" \
+         N "Scarica solo le ROM Neo Geo" \
+         G "Scarica solo i Game & Watch" \
+         U "Installa / aggiorna i file di Insert-Coin (ufficiale)" \
+         R "AVVIA AGGIORNAMENTO INSERT-COIN" \
+         0 "Indietro") || break
+      case "$c" in
+         1) ms_ui_checklist "Cosa aggiornare" "Opzioni di aggiornamento di Insert-Coin" update ;;
+         2) v=$(ms_ui_menu "Core Single/Dual SDRAM" "Quali core arcade installare" \
+               0 "Single SDRAM" 1 "Dual SDRAM" 2 "Entrambi (Single e Dual)") || continue
+            ms_ic_set "dualsdram=$v" || ms_ui_msg "$MS_TITLE" "Errore: $MS_LAST_MSG" ;;
+         3) ms_ui_checklist "Core console" "Core console da aggiornare" console ;;
+         4) ms_ui_checklist "Pulizia" "File e core da eliminare durante l'aggiornamento" clean ;;
+         5) ms_ui_checklist "Cartelle e categorie" "Come organizzare il menu Insert-Coin" folder ;;
+         6) ms_menu_pack_target ;;
+         7) ms_ui_yesno_no "$MS_TITLE" "Riportare tutte le opzioni di Insert-Coin ai valori predefiniti?" &&
+               { ms_ic_reset || ms_ui_msg "$MS_TITLE" "Errore: $MS_LAST_MSG"; } ;;
+         N) ms_ic_pack_ui neo ;;
+         G) ms_ic_pack_ui gnw ;;
+         U) ms_ic_install_ui ;;
+         R) ms_ic_run_ui ;;
+         0) break ;;
+      esac
+   done
+}
+
 ms_status_text() {
    local eff
    eff=$(ms_effective_mame_dir)
@@ -1964,6 +3162,8 @@ ms_main_menu() {
       c=$(ms_ui_menu "$MS_TITLE v$MS_VERSION" "$(ms_status_text)" \
          1 "Scegli destinazione (micro SD / USB)" \
          2 "Scarica / aggiorna ROM MAME (solo MAME)" \
+         I "Insert-Coin: setup e aggiornamento (core, MRA, Neo Geo...)" \
+         C "Impostazioni CRT (uscita VGA 15/31 kHz)" \
          3 "Verifica integrita' ROM presenti" \
          4 "Cerca ed elimina duplicati" \
          5 "Migra cartella games/mame su un'altra periferica" \
@@ -1974,6 +3174,8 @@ ms_main_menu() {
          0 "Esci") || break
       case "$c" in
          1) ms_menu_device ;;
+         I) ms_menu_insertcoin ;;
+         C) ms_menu_crt ;;
          2) ms_run_gauge "Download ROM MAME" ms_download_all
             ms_show_output "Esito download" ;;
          3) vm=$(ms_ui_menu "Verifica integrita' ROM" "La verifica veloce rilegge solo le ROM nuove o cambiate dall'ultimo controllo (database).\nQuella completa rilegge tutto (lenta)." \
@@ -1992,7 +3194,7 @@ ms_main_menu() {
                ms_ui_text "Duplicati" "$MS_WORK/dup_report.txt"
                if ms_ui_yesno "$MS_TITLE" "Eliminare i $(wc -l < "$MS_WORK/dup_delete.lst" | tr -d ' ') file elencati?\n(Vengono tenute le copie nella cartella usata da MiSTer.)"; then
                   ms_dup_delete > "$MS_WORK/last_run.txt" 2>&1
-                  ms_ui_msg "$MS_TITLE" "$(sed 's/\x1b\[[0-9;]*m//g' "$MS_WORK/last_run.txt")"
+                  ms_ui_msg "$MS_TITLE" "$(ms_strip_ansi "$MS_WORK/last_run.txt")"
                fi
             else
                ms_ui_text "Duplicati" "$MS_WORK/dup_report.txt"
@@ -2014,18 +3216,26 @@ ms_main_menu() {
 # =============================================================================
 ms_main() {
    ms_config_load
+   ms_ic_recover
    case "${1:-}" in
-      "")               ms_main_menu ;;
+      "")               ms_crt_check_pending; ms_main_menu ;;
       --download)       ms_download_all ;;
       --verify)         if [ "${2:-}" = "--full" ]; then ms_verify_existing full; else ms_verify_existing quick; fi; local rc=$?; [ -s "$MS_WORK/bad.lst" ] && cat "$MS_WORK/bad.lst"; return $rc ;;
       --duplicates)     ms_dup_scan; cat "$MS_WORK/dup_report.txt"; [ "${2:-}" = "--yes" ] && ms_dup_delete; return 0 ;;
       --check-mra)      ms_check_mra; local rc=$?; cat "$MS_WORK/mra_report.txt"; return $rc ;;
+      --insertcoin)     exec 3>&1; ms_menu_insertcoin ;;
+      --ic-update)      ms_ic_update ;;
+      --ic-install)     ms_ic_install ;;
+      --crt)            exec 3>&1; ms_menu_crt ;;
+      --crt-off)        rm -f -- "$MS_WORK/crt_pending"; ms_crt_write off && echo "Impostazioni CRT tolte da $MS_MISTER_INI" ;;
+      --neogeo)         MS_PACK_COPY_OK=0; [ "${2:-}" = "--copy" ] && MS_PACK_COPY_OK=1; ms_pack_job neo ;;
+      --gnw)            MS_PACK_COPY_OK=0; [ "${2:-}" = "--copy" ] && MS_PACK_COPY_OK=1; ms_pack_job gnw ;;
       --history)        echo "== Storico operazioni =="; ms_hist_summary; echo; echo "== Errori =="; ms_hist_errors ;;
       --db-status)      ms_romdb_stats "$(ms_dest_dir)" ;;
       --print-mame-dir) ms_mister_mame_dir ;;
       --print-dest)     ms_dest_dir ;;
       --status)         ms_status_text ;;
-      -h|--help)        sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//' ;;
+      -h|--help)        sed -n '3,/^# =====/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
       *)                echo "Opzione sconosciuta: $1 (usa --help)"; return 2 ;;
    esac
 }
