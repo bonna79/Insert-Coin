@@ -73,6 +73,8 @@ Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
 |---|---|
 | Scegli destinazione | micro SD (`/media/fat`, default) or a mounted USB drive `/media/usb0` … `/media/usb5`; ROMs go to `<device>/games/mame` |
 | Scarica / aggiorna ROM MAME | downloads **only** the Insert-Coin MAME ROMs (list taken from `update/mame.sh` + `update/mame_cv1k.sh`) |
+| I – Insert-Coin: setup e aggiornamento | all the options of the original Insert-Coin setup in the same windows, install / update of the official Insert-Coin files and the full update run (see below) |
+| C – Impostazioni CRT | big, progressive text for the MiSTer menu and scripts on a CRT (VGA output, 15/31 kHz), with a 10 second test and automatic revert (see below) |
 | Verifica integrità | checks size + MD5 against archive.org metadata and tests every zip; bad files can be re-downloaded (the old file is kept until the new one is verified). **Veloce** (default) only reads ROMs that are new or whose size/date changed since the last good check (ROM database); **Completa** re-reads everything |
 | Cerca ed elimina duplicati | removes empty files, wget leftovers (`x.zip.1`), identical case-variants and identical copies in mame folders MiSTer does not use; files that differ are only reported |
 | Migra cartella games/mame | moves a whole mame folder to another device: copy → read back → MD5 compare → delete original. When both devices have a different copy of the same ROM, the better one is kept in the destination (readable zip > MD5 of the Insert-Coin archive > part CRCs requested by the .mra files > bigger file); the discarded copies stay in the source folder and you are asked whether to delete them |
@@ -113,6 +115,81 @@ scripts that touched `/media/fat/games/mame` directly (`neogeo.sh`, `pre.sh`,
 `res.sh`, `install_res.sh`, `install_local.sh`, `suppr_mame_roms.sh`) now use
 the folder MiSTer really reads.
 
+**Merged ROMs are kept.** A zip that differs from the archive.org copy (for
+example one you merged yourself with several regions / versions of the same
+game) is no longer reported as bad. The verification tests the whole zip (every
+CRC, no extra data after the end of the archive) and keeps it when it holds
+every part CRC the `.mra` files ask for, or when it is bigger than the
+archive.org copy (a merge). It is stored as `MERGE` in the ROM database
+("VERIFICA TENUTA" in the history), listed at the end of the check, and is
+never marked bad, re-downloaded or replaced. Only damaged zips, or smaller ones
+missing CRCs requested by the `.mra` files, stay "non valide".
+
+#### I – Insert-Coin setup and update
+
+Insert-Coin does not have to be installed separately any more: if it is
+missing, menu **I** offers to install it.
+
+- **Install / update (U, `--ic-install`)**: the files come from the official
+  Insert-Coin list, the same one `update_all` uses (the
+  `[funkycochise/Insert-Coin]` entry of `downloader.ini`, which can stay where
+  it is). Only new or changed files are downloaded, each one checked against
+  the size and MD5 of the list; replaced files are backed up in
+  `mame_storage/icinst/backup_<date>`. The list may only write Insert-Coin
+  files (`Scripts/#insertcoin/`, `Scripts/#insertcoin_maint/`,
+  `Scripts/update_all_insertcoin*.sh`, `names.py`): anything else (other paths,
+  `..`, other sites) makes the whole list be refused and nothing is touched.
+  `setup.ini` and `names.ini` are never overwritten, only missing keys are added.
+- **Setup options**, saved in `Scripts/#insertcoin/setup.ini` in the same format
+  as the original `setup.py`: what to update (Insert-Coin menu / MRAs, extra
+  arcade cores, console and computer cores, MAME / Neo Geo / Game & Watch ROMs,
+  Main MiSTer beta), Single / Dual SDRAM cores, console cores, cleanup, menu
+  folders and categories, defaults.
+- **Neo Geo and Game & Watch** ROMs go to the folder MiSTer really uses (same
+  rule as `games/mame`: USB first, then SD), or to a chosen SD / USB device;
+  each file is checked against archive.org size and MD5, `romsets.xml` is
+  updated with a backup. When Neo Geo moves to USB the existing SD folder is
+  first copied and verified (after asking); originals are never deleted.
+- **AVVIA AGGIORNAMENTO (R, `--ic-update`)** shows what will be done and asks,
+  then: updates the Insert-Coin files from the official list (if the network
+  is down it goes on with the installed ones), runs the original `run.sh` with
+  its ROM and Main options switched off (restored right after, and on the next
+  start if the MiSTer is switched off in the middle), downloads the MAME,
+  Neo Geo and Game & Watch ROMs to the right folder with the usual checks, and
+  for Main beta checks that the file is a real MiSTer ARM program, keeps
+  `MiSTer.bak` and asks before rebooting (never reboots by itself).
+
+#### C – CRT settings
+
+Uses the MiSTer option `fb_terminal=2`: the console (menu and scripts) becomes
+640x240 progressive with big text. The script writes it in a marked `[Menu]`
+block at the end of `MiSTer.ini`, so it only affects the menu and scripts, not
+cores and games.
+
+| Choice | VGA output | Text |
+|---|---|---|
+| 15 kHz NTSC 60 Hz (recommended, tested on a real CRT) | 640x240 progressive | 80x30 |
+| 31 kHz VGA 60 Hz (not yet tested on real hardware) | 640x480 progressive | 80x30 |
+| Disattiva | as before | |
+
+- Every choice is shown live for 10 seconds: without **Tieni** everything goes
+  back and `MiSTer.ini` is not touched. When the frequency changes the MiSTer
+  menu is restarted; reopen the script within 60 seconds to confirm, otherwise
+  it reverts by itself.
+- PAL 50 Hz modes (640x288, 640x576) are not offered: they break the picture on
+  MiSTer. An active one is still recognised and can be turned off.
+- HDMI always shows the same menu picture as VGA (scaled). It does not work
+  with `vga_scaler=1` or `direct_video=1` (the script says so).
+- Emergency: `insertcoin_mame_storage.sh --crt-off` over SSH, or delete the
+  block starting with `; >>> insertcoin_mame_storage` at the end of
+  `MiSTer.ini` (the original is saved once as `MiSTer.ini.ms_crt_orig`).
+
+**Other fixes in 1.5.0.** Colour codes such as `^[[0;34m` no longer appear in
+the windows (MiSTer's busybox `sed` has no `\x1b`); during long downloads the
+MB received of the current file are shown under the bar; the progress line no
+longer sticks to the next output line over SSH.
+
 Command line: `--download`, `--verify [--full]`, `--history`, `--db-status`,
-`--duplicates [--yes]`, `--check-mra`,
+`--duplicates [--yes]`, `--check-mra`, `--insertcoin`, `--ic-install`,
+`--ic-update`, `--neogeo [--copy]`, `--gnw [--copy]`, `--crt`, `--crt-off`,
 `--print-mame-dir`, `--print-dest`, `--status`, `--help`.
