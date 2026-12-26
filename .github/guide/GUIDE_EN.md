@@ -268,4 +268,4 @@ ROMs, games and the Insert-Coin menu stay where they are.
 
 ---
 
-Technical details and command-line options are on the [main page](../../README.md#mame-roms-on-micro-sd-or-usb-insertcoin_mame_storagesh). Insert-Coin is a project by [funkycochise](https://github.com/funkycochise/Insert-Coin).
+Technical details and command-line options are in the [technical notes](TECHNICAL.md). Insert-Coin is a project by [funkycochise](https://github.com/funkycochise/Insert-Coin).
