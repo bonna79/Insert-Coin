@@ -47,7 +47,7 @@ Devi copiare **un solo file** nella cartella `Scripts` della micro SD. Scegli il
 
 ### Modo A: dal computer
 
-1. Apri la [pagina dello script](../../Scripts/insertcoin_mame_storage.sh) e premi il pulsante **Download raw file** (la freccia verso il basso, in alto a destra).
+1. [Scarica lo script](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh). Il link porta sempre all'ultima versione; le novità sono nella [pagina della release](https://github.com/bonna79/Insert-Coin/releases/latest).
 2. Copia il file `insertcoin_mame_storage.sh` nella cartella `Scripts` della micro SD. Puoi farlo in due modi:
    - spegni la MiSTer, metti la micro SD nel computer e copia il file;
    - oppure, senza togliere la SD, collegati alla MiSTer con un programma SFTP come FileZilla o WinSCP e copia il file in `/media/fat/Scripts/`. Se non li hai cambiati, l'utente è `root` e la password è `1`.
@@ -59,7 +59,7 @@ Il nome deve restare esattamente `insertcoin_mame_storage.sh`. Non aprire e salv
 Collegati alla MiSTer con SSH e incolla questa riga:
 
 ```bash
-curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://raw.githubusercontent.com/bonna79/Insert-Coin/main/Scripts/insertcoin_mame_storage.sh
+curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh
 ```
 
 ## 4. Primo avvio, passo per passo
