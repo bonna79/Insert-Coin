@@ -2,7 +2,7 @@
 
 🇬🇧 [Read this guide in English](GUIDE_EN.md) · [Torna alla pagina principale](../../README.md)
 
-Questa guida è per chi parte da zero. Vale per la versione **1.5.0** dello script `insertcoin_mame_storage.sh`.
+Questa guida è per chi parte da zero. Vale per la versione **1.6.0** dello script `insertcoin_mame_storage.sh`.
 
 1. [A cosa serve](#1-a-cosa-serve)
 2. [Cosa ti serve](#2-cosa-ti-serve)
@@ -11,8 +11,9 @@ Questa guida è per chi parte da zero. Vale per la versione **1.5.0** dello scri
 5. [Giocare](#5-giocare)
 6. [Tenere tutto aggiornato](#6-tenere-tutto-aggiornato)
 7. [Tutte le voci del menu](#7-tutte-le-voci-del-menu)
-8. [Problemi comuni](#8-problemi-comuni)
-9. [Togliere lo script](#9-togliere-lo-script)
+8. [Gestione risorse: file, editor e formattazione](#8-gestione-risorse-file-editor-e-formattazione)
+9. [Problemi comuni](#9-problemi-comuni)
+10. [Togliere lo script](#10-togliere-lo-script)
 
 ## 1. A cosa serve
 
@@ -22,6 +23,7 @@ Insert-Coin crea sulla MiSTer un menu arcade ordinato per produttore, sistema e 
 - **scarica le ROM MAME** e controlla che ogni file sia integro;
 - mette le ROM sulla **micro SD oppure su un disco o una chiavetta USB**, e le sposta dall'una all'altra;
 - scarica, se vuoi, anche le ROM Neo Geo e i Game & Watch;
+- copia, sposta, elimina e modifica i file su micro SD e USB, e formatta le chiavette;
 - rende leggibili menu e script su un **televisore o monitor CRT**.
 
 Lo script non sostituisce `update_all`, che resta lo strumento con cui la MiSTer scarica i core e i giochi arcade di base.
@@ -32,7 +34,7 @@ Lo script non sostituisce `update_all`, che resta lo strumento con cui la MiSTer
 |---|---|
 | Una MiSTer funzionante | con la sua micro SD |
 | Connessione a internet | la MiSTer deve essere collegata con cavo o Wi-Fi |
-| Una tastiera USB | per muoversi nelle finestre dello script |
+| Una tastiera USB | per muoversi nelle finestre dello script. Se colleghi anche un mouse USB puoi usare quello |
 | `update_all` già eseguito almeno una volta | Insert-Coin costruisce il suo menu con i giochi che trova nella cartella `_Arcade`. Se è vuota, il menu resta vuoto. Se non hai ancora `update_all`, segui le [istruzioni ufficiali](https://github.com/theypsilon/Update_All_MiSTer#readme) |
 | Spazio libero | le ROM sono più di 1600 file. Prima di scaricare, lo script calcola lo spazio che serve e si ferma se non basta |
 | Disco o chiavetta USB (facoltativo) | utile se la micro SD è piccola |
@@ -64,6 +66,8 @@ curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://
 
 **Tasti:** frecce per muoverti, `INVIO` per confermare, `TAB` per passare da un pulsante all'altro, `SPAZIO` per attivare o disattivare un'opzione, `ESC` per tornare indietro.
 
+**Mouse:** se hai un mouse USB, compare un cursore arancione. Clicca su voci e pulsanti, e usa la rotella per scorrere.
+
 ### Passo 1: apri lo script
 
 Dal menu principale della MiSTer premi `F12`, apri **Scripts** e scegli **insertcoin_mame_storage**. Compare il menu principale:
@@ -80,7 +84,7 @@ Le ROM andranno nella cartella `games/mame` del dispositivo scelto. Se hai già 
 
 ### Passo 3: installa Insert-Coin (voce I)
 
-Scegli **I, Insert-Coin: setup e aggiornamento**. Se Insert-Coin non c'è ancora, lo script propone di installarlo. Rispondi **Yes**.
+Scegli **I, Insert-Coin: setup e aggiornamento**. Se Insert-Coin non c'è ancora, lo script propone di installarlo. Rispondi **Sì**.
 
 ![Richiesta di installare Insert-Coin](img/install.png)
 
@@ -90,25 +94,25 @@ Alla fine vedi l'elenco dei file installati e la riga **Risultato**, che deve in
 
 ### Passo 4: scegli cosa scaricare (voce 1 del menu Insert-Coin)
 
-Scegli **1, Cosa aggiornare**. Attiva le opzioni con `SPAZIO` (l'asterisco vuol dire attiva) e salva con `INVIO`.
+Scegli **1, Cosa aggiornare**. Attiva le opzioni con `SPAZIO` (la X vuol dire attiva) e salva con `INVIO`.
 
 ![Opzioni di aggiornamento](img/options.png)
 
 | Opzione | Cosa fa | All'inizio |
 |---|---|---|
-| `insertcoin_menu` | crea il menu arcade Insert-Coin | attiva: **lasciala attiva** |
-| `additional_res` | aggiunge altri core e giochi arcade | spenta |
-| `console_core` | aggiorna i core di console e computer | spenta |
-| `mame_rom` | scarica le ROM MAME | spenta: **attivala**, senza ROM i giochi non partono |
-| `neo_rom` | scarica le ROM Neo Geo | spenta |
-| `gnw_rom` | scarica i Game & Watch | spenta |
-| `main_mister` | sostituisce il programma principale della MiSTer con la versione beta di Insert-Coin | spenta: se non sai cos'è, **lasciala spenta** |
+| Crea/aggiorna il menu Insert-Coin | crea il menu arcade Insert-Coin | attiva: **lasciala attiva** |
+| Risorse aggiuntive | aggiunge altri core e giochi arcade | spenta |
+| Aggiorna core console e home computer | aggiorna i core di console e computer | spenta |
+| Scarica ROM MAME | scarica le ROM MAME | spenta: **attivala**, senza ROM i giochi non partono |
+| Scarica ROM Neo Geo | scarica le ROM Neo Geo | spenta |
+| Scarica Game & Watch | scarica i Game & Watch | spenta |
+| Aggiorna il Main MiSTer beta | sostituisce il programma principale della MiSTer con la versione beta di Insert-Coin | spenta: se non sai cos'è, **lasciala spenta** |
 
 Se nella MiSTer hai due moduli SDRAM, controlla anche la voce **2, Core**.
 
 ### Passo 5: avvia (voce R)
 
-Scegli **R, AVVIA AGGIORNAMENTO INSERT-COIN**. Lo script mostra un riepilogo: controlla che la cartella delle ROM sia quella giusta e rispondi **Yes**.
+Scegli **R, AVVIA AGGIORNAMENTO INSERT-COIN**. Lo script mostra un riepilogo: controlla che la cartella delle ROM sia quella giusta e rispondi **Sì**.
 
 ![Riepilogo prima di partire](img/summary.png)
 
@@ -149,12 +153,13 @@ Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sosti
 | **2** Scarica / aggiorna ROM MAME | per scaricare solo le ROM MAME mancanti, senza aggiornare il resto |
 | **I** Insert-Coin: setup e aggiornamento | per installare, configurare e aggiornare Insert-Coin |
 | **C** Impostazioni CRT | se usi un CRT collegato all'uscita VGA e le scritte sono troppo piccole. Ogni scelta si prova per 10 secondi e senza conferma torna tutto come prima |
+| **G** Gestione risorse | per gestire i file su micro SD e USB, modificare un testo o formattare una chiavetta. Vedi il [capitolo 8](#8-gestione-risorse-file-editor-e-formattazione) |
 | **3** Verifica integrità ROM presenti | se un gioco non parte: trova le ROM rovinate e propone di riscaricarle |
 | **4** Cerca ed elimina duplicati | per liberare spazio. Prima di cancellare chiede conferma |
 | **5** Migra cartella games/mame | per spostare tutte le ROM, ad esempio da micro SD a USB. Ogni file viene copiato e confrontato prima di cancellare l'originale |
 | **6** ROM non usate da MiSTer | se hai ROM rimaste in una cartella che la MiSTer non legge |
 | **7** Verifica file MRA | per sapere a quali giochi manca la ROM |
-| **8** Impostazioni | controlli e numero di tentativi. I valori iniziali vanno bene per tutti |
+| **8** Impostazioni | controlli, numero di tentativi, velocità del mouse e tipo di finestre. I valori iniziali vanno bene per quasi tutti |
 | **9** Storico, errori e registro | per vedere cosa è stato fatto e quali errori ci sono stati |
 
 ### Menu I (Insert-Coin)
@@ -163,7 +168,7 @@ Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sosti
 |---|---|
 | **1** Cosa aggiornare | le opzioni del [passo 4](#passo-4-scegli-cosa-scaricare-voce-1-del-menu-insert-coin) |
 | **2** Core | versione dei core per uno (Single) o due (Dual) moduli SDRAM |
-| **3** Core console da aggiornare | quali console aggiornare, se `console_core` è attiva |
+| **3** Core console da aggiornare | quali console aggiornare, se l'opzione **Aggiorna core console** è attiva |
 | **4** Pulizia | elimina vecchi file durante l'aggiornamento. Tutto spento all'inizio |
 | **5** Cartelle e categorie del menu | quali cartelle e generi mostrare in #Insert-Coin |
 | **6** Neo Geo e Game & Watch su | dove salvarli. All'inizio nello stesso dispositivo delle ROM MAME |
@@ -172,7 +177,67 @@ Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sosti
 | **U** Installa / aggiorna i file di Insert-Coin | installa o aggiorna solo i file di Insert-Coin, senza scaricare ROM |
 | **R** AVVIA AGGIORNAMENTO | esegue tutto quello che hai scelto |
 
-## 8. Problemi comuni
+## 8. Gestione risorse: file, editor e formattazione
+
+Scegli **G** nel menu principale. Si aprono due pannelli: la micro SD a sinistra, la periferica USB a destra. Funziona con il mouse e con la tastiera.
+
+![Gestione risorse](img/files.png)
+
+### Copiare o spostare file
+
+1. Nel pannello di partenza seleziona i file con `SPAZIO`, oppure con un clic nella colonna stretta a sinistra del nome.
+2. Nell'altro pannello apri la cartella di destinazione. `TAB` passa da un pannello all'altro.
+3. Torna al primo pannello e premi `F5` per copiare o `F6` per spostare. Controlla la finestra di conferma e scegli **OK**.
+
+Puoi anche usare il **tasto destro**: scegli **Copia** o **Taglia**, vai nella cartella di destinazione e scegli **Incolla qui**.
+
+![Menu del tasto destro](img/files_menu.png)
+
+Ogni copia viene riletta e confrontata con l'originale. Se un file esiste già, lo script chiede cosa fare.
+
+### Tasti
+
+| Tasto | Cosa fa |
+|---|---|
+| `F1` | aiuto |
+| `F2` | cambia disco, oppure formatta una periferica USB |
+| `F3` / `F4` | apre un file di testo per leggerlo / per modificarlo |
+| `F5` / `F6` | copia / sposta nell'altro pannello |
+| `F7` | crea una cartella |
+| `F8` | elimina: **non c'è un cestino** |
+| `F9` | apre il menu |
+| `F10` | esce |
+
+### Modificare un file di testo
+
+Premi `F4` su un file di testo, ad esempio `MiSTer.ini`. Salva con `F2` ed esci con `F10`. Al primo salvataggio l'originale resta accanto con il nome che finisce in `.bak`. ROM e programmi non si aprono, per non rovinarli.
+
+### Formattare una chiavetta o un disco USB
+
+> **Attenzione:** la formattazione cancella **tutto** il contenuto del disco, per sempre.
+
+1. Premi `F2` e scegli **Formatta una chiavetta / disco USB**.
+2. Scegli il disco: controlla nome e dimensione.
+3. Scegli il formato e il nome.
+
+![Scelta del formato](img/format.png)
+
+| Formato | Quando sceglierlo |
+|---|---|
+| FAT32 | consigliato: lo leggono tutti. Ogni file può essere al massimo di 4 GB |
+| exFAT | se hai file più grandi di 4 GB |
+| FAT16 | solo per dischi fino a 2 GB, altrimenti non compare |
+| Linux ext4 | solo per MiSTer e Linux: Windows non lo legge |
+
+4. Leggi l'avviso e scegli **Continua**, poi scrivi il nome del disco che ti viene indicato (ad esempio `sda`). Qualsiasi altra cosa annulla tutto.
+
+La micro SD della MiSTer non si può formattare da qui.
+
+## 9. Problemi comuni
+
+**Il cursore del mouse è troppo lento o troppo veloce.** Voce **8**, **Velocita' del mouse**.
+
+**Le finestre si vedono male.** Nella voce **8** prova a cambiare **Bordi delle finestre**, oppure imposta **Finestre** su quelle classiche, che si usano solo con la tastiera.
 
 **La periferica USB non compare.** Collegala prima di aprire lo script, poi riaprilo. La MiSTer legge le ROM solo da `usb0` a `usb5`.
 
@@ -190,7 +255,7 @@ Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sosti
 
 **Dopo una prova CRT lo schermo non si vede.** Aspetta: senza conferma l'immagine torna da sola come prima, al massimo dopo un minuto. Se hai già confermato, collegati con SSH, esegui `bash /media/fat/Scripts/insertcoin_mame_storage.sh --crt-off` e riavvia la MiSTer.
 
-## 9. Togliere lo script
+## 10. Togliere lo script
 
 1. Se hai attivato le impostazioni CRT, disattivale prima con la voce **C**, **Disattiva**.
 2. Cancella `insertcoin_mame_storage.sh` dalla cartella `Scripts`.

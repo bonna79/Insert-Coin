@@ -89,6 +89,7 @@ Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
 | Scarica / aggiorna ROM MAME | downloads **only** the Insert-Coin MAME ROMs (list taken from `update/mame.sh` + `update/mame_cv1k.sh`) |
 | I – Insert-Coin: setup e aggiornamento | all the options of the original Insert-Coin setup in the same windows, install / update of the official Insert-Coin files and the full update run (see below) |
 | C – Impostazioni CRT | big, progressive text for the MiSTer menu and scripts on a CRT (VGA output, 15/31 kHz), with a 10 second test and automatic revert (see below) |
+| G – Gestione risorse | two-panel file manager (micro SD / USB), text editor and USB formatting (see below) |
 | Verifica integrità | checks size + MD5 against archive.org metadata and tests every zip; bad files can be re-downloaded (the old file is kept until the new one is verified). **Veloce** (default) only reads ROMs that are new or whose size/date changed since the last good check (ROM database); **Completa** re-reads everything |
 | Cerca ed elimina duplicati | removes empty files, wget leftovers (`x.zip.1`), identical case-variants and identical copies in mame folders MiSTer does not use; files that differ are only reported |
 | Migra cartella games/mame | moves a whole mame folder to another device: copy → read back → MD5 compare → delete original. When both devices have a different copy of the same ROM, the better one is kept in the destination (readable zip > MD5 of the Insert-Coin archive > part CRCs requested by the .mra files > bigger file); the discarded copies stay in the source folder and you are asked whether to delete them |
@@ -200,6 +201,24 @@ cores and games.
   block starting with `; >>> insertcoin_mame_storage` at the end of
   `MiSTer.ini` (the original is saved once as `MiSTer.ini.ms_crt_orig`).
 
+#### G – File manager, text editor, USB format (1.6.0)
+
+- **Mouse**: every window works with a USB mouse (orange block pointer) as well
+  as with the keyboard. Speed, window borders and the classic keyboard-only
+  `dialog` windows can be chosen in *Impostazioni*.
+- **File manager** (`--files`): micro SD and USB side by side; copy, cut, paste,
+  move, delete, rename, new folder, from the right-click menu or F-keys. Every
+  operation is confirmed first, copies are read back and compared (MD5), and a
+  move deletes the originals only after all copies are verified. Existing files
+  are never overwritten without asking; MiSTer system files need a second
+  confirmation.
+- **Text editor** (`--edit FILE`): keeps line endings and encoding, saves
+  through a verified temporary file and keeps the original as `.bak`. Binary
+  files are not opened.
+- **USB format**: FAT32, exFAT, FAT16 (up to 2 GB) or Linux ext4, USB drives
+  only, never the micro SD; needs two confirmations, the second by typing the
+  drive name.
+
 **Other fixes in 1.5.0.** Colour codes such as `^[[0;34m` no longer appear in
 the windows (MiSTer's busybox `sed` has no `\x1b`); during long downloads the
 MB received of the current file are shown under the bar; the progress line no
@@ -208,4 +227,5 @@ longer sticks to the next output line over SSH.
 Command line: `--download`, `--verify [--full]`, `--history`, `--db-status`,
 `--duplicates [--yes]`, `--check-mra`, `--insertcoin`, `--ic-install`,
 `--ic-update`, `--neogeo [--copy]`, `--gnw [--copy]`, `--crt`, `--crt-off`,
+`--files`, `--edit FILE`,
 `--print-mame-dir`, `--print-dest`, `--status`, `--help`.

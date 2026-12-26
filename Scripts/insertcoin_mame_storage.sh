@@ -21,6 +21,8 @@
 #     the official Insert-Coin files and update run (run.sh), Neo Geo and
 #     Game & Watch ROMs also on USB
 #   - CRT settings for the menu / scripts picture on the VGA output (15/31 kHz)
+#   - every window also works with a USB mouse; "Gestione risorse": two panel
+#     file manager (SD / USB), text editor, format a USB disk
 #
 #  How MiSTer finds MAME ROMs (Main_MiSTer: file_io.cpp findPrefixDir() and
 #  support/arcade/mra_loader.cpp set_arcade_root()):
@@ -46,6 +48,8 @@
 #   insertcoin_mame_storage.sh --neogeo | --gnw   Neo Geo ROMs / Game & Watch (SD or USB)
 #   insertcoin_mame_storage.sh --crt         CRT settings (VGA output of menu and scripts)
 #   insertcoin_mame_storage.sh --crt-off     emergency: remove the CRT settings from MiSTer.ini
+#   insertcoin_mame_storage.sh --files       "Gestione risorse": file manager SD / USB (mouse)
+#   insertcoin_mame_storage.sh --edit FILE   DOS style text editor (keeps line endings, .bak)
 #   insertcoin_mame_storage.sh --db-status   ROM database summary
 #   insertcoin_mame_storage.sh --duplicates [--yes]  report (and remove) duplicates
 #   insertcoin_mame_storage.sh --check-mra   check .mra -> ROM resolution
@@ -54,7 +58,7 @@
 #   MS_LIB_ONLY=1 source insertcoin_mame_storage.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.5.0"
+MS_VERSION="1.6.0"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -93,6 +97,9 @@ ms_config_defaults() {
    MS_CFG_USE_IN_INSERTCOIN=1
    MS_CFG_DUP_AFTER_DOWNLOAD=0
    MS_CFG_PACK_TARGET=""
+   MS_CFG_UI=mouse
+   MS_CFG_MOUSE_SPEED=3
+   MS_CFG_UI_BORDERS=auto
 }
 
 # =============================================================================
@@ -288,6 +295,12 @@ ms_config_load() {
    case "$v" in [1-9]) MS_CFG_RETRIES="$v" ;; esac
    v=$(ms_ini_get "$MS_INI" packs_target)
    if [ -n "$v" ] && ms_valid_target "$v"; then MS_CFG_PACK_TARGET="$v"; fi
+   v=$(ms_ini_get "$MS_INI" interface)
+   case "$v" in mouse|dialog) MS_CFG_UI="$v" ;; esac
+   v=$(ms_ini_get "$MS_INI" mouse_speed)
+   case "$v" in [1-5]) MS_CFG_MOUSE_SPEED="$v" ;; esac
+   v=$(ms_ini_get "$MS_INI" window_borders)
+   case "$v" in auto|lines|ascii) MS_CFG_UI_BORDERS="$v" ;; esac
    return 0
 }
 
@@ -306,6 +319,9 @@ ms_config_save() {  # atomic write + read back check
       echo "use_in_insertcoin=$MS_CFG_USE_IN_INSERTCOIN"
       echo "remove_duplicates_after_download=$MS_CFG_DUP_AFTER_DOWNLOAD"
       echo "packs_target=$MS_CFG_PACK_TARGET"
+      echo "interface=$MS_CFG_UI"
+      echo "mouse_speed=$MS_CFG_MOUSE_SPEED"
+      echo "window_borders=$MS_CFG_UI_BORDERS"
    } > "$tmp" || { rm -f "$tmp"; return 1; }
    sync
    mv -f "$tmp" "$MS_INI" || { rm -f "$tmp"; return 1; }
@@ -2697,12 +2713,3629 @@ ms_menu_crt() {
    done
 }
 
+read -r -d '' MS_PY_UI <<'PYUIEOF'
+# msui: dialog-compatible windows with USB mouse support.
+# Usage: same options as dialog for the widgets the script uses:
+#   --msgbox --yesno --infobox --textbox --gauge --menu --checklist --mixedform
+# Draws on /dev/tty (MS_UI_TTY; else the terminal of stdin/stdout), result on stderr, exit codes like dialog:
+# 0 OK/Yes, 1 Cancel/No, 3 Extra button, 255 Esc / timeout, 99 internal error.
+# Mouse: real mice from /proc/bus/input/devices (/dev/input/mouseN, else
+# /dev/input/mice; MS_MOUSE_DEV forces one; MS_MOUSE=0 disables), cursor = light
+# orange block; over SSH the terminal's own mouse (xterm SGR reports) works too.
+import os
+import sys
+import time
+import select
+import socket
+import struct
+import termios
+import fcntl
+import signal
+import re
+
+ESC = "\x1b"
+# attributes: (fg, bg, bold)  colours 0..7, 8 = orange (cursor)
+A_SCREEN = (7, 4, False)
+A_WIN = (0, 7, False)
+A_BORDER = (7, 7, True)
+A_BORDER2 = (0, 7, False)
+A_TITLE = (4, 7, True)
+A_BTN = (0, 7, False)
+A_BTN_ON = (7, 4, True)
+A_BTN_KEY = (1, 7, True)
+A_BTN_KEY_ON = (3, 4, True)
+A_ITEM = (0, 7, False)
+A_ITEM_ON = (7, 4, True)
+A_TAG = (1, 7, True)
+A_TAG_ON = (3, 4, True)
+A_SHADOW = (0, 0, False)
+A_FIELD = (7, 4, True)
+A_FIELD_OFF = (0, 6, False)
+A_CUR = (0, 8, False)
+A_TCUR = (0, 7, False)       # text caret: black on white (the mouse is orange)
+A_BAR = (7, 4, True)
+A_ARROW = (2, 7, True)
+
+KEYS = {
+    "[A": "up", "[B": "down", "[C": "right", "[D": "left",
+    "OA": "up", "OB": "down", "OC": "right", "OD": "left",
+    "[5~": "pgup", "[6~": "pgdn", "[1~": "home", "[7~": "home", "[H": "home", "OH": "home",
+    "[4~": "end", "[8~": "end", "[F": "end", "OF": "end", "[2~": "ins", "[3~": "del", "[Z": "btab",
+    "[[A": "f1", "[[B": "f2", "[[C": "f3", "[[D": "f4", "[[E": "f5",
+    "OP": "f1", "OQ": "f2", "OR": "f3", "OS": "f4",
+    "[11~": "f1", "[12~": "f2", "[13~": "f3", "[14~": "f4", "[15~": "f5", "[17~": "f6",
+    "[18~": "f7", "[19~": "f8", "[20~": "f9", "[21~": "f10", "[23~": "f11", "[24~": "f12",
+}
+KEY_PREFIXES = set()
+for _k in KEYS:
+    for _i in range(1, len(_k)):
+        KEY_PREFIXES.add(_k[:_i])
+SGR_RE = re.compile(r"\[<(\d+);(\d+);(\d+)([Mm])")
+
+
+def ascii_mode():
+    """plain + - | borders: asked for, or a Linux console that is not in UTF-8 mode"""
+    v = os.environ.get("MS_UI_ASCII", "")
+    if v in ("0", "1"):
+        return v == "1"
+    if os.environ.get("TERM", "") == "linux":
+        # python itself turns a C locale into C.UTF-8 (PEP 538): the script passes the real one
+        loc = os.environ.get("MS_UI_LOCALE")
+        if loc is None:
+            loc = os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or ""
+        return "utf" not in loc.lower()
+    return False
+
+
+class Quit(Exception):
+    def __init__(self, code, out=""):
+        Exception.__init__(self, code)
+        self.code = code
+        self.out = out
+
+
+# ----------------------------------------------------------------------------
+LOADER = "import msui; msui.entry()"
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def same_tty(pid, rdev):
+    if not rdev:
+        return False
+    try:
+        for fdn in os.listdir("/proc/%d/fd" % pid):
+            try:
+                st = os.stat("/proc/%d/fd/%s" % (pid, fdn))
+            except OSError:
+                continue
+            if st.st_rdev in rdev:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def kill_orphans(rdev=None):
+    """a window left behind by a script that was killed (no parent any more)
+    keeps reading the mouse and the keys: end it. Only our own engine
+    processes whose parent is gone (ppid 1) are touched."""
+    me = os.getpid()
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for n in names:
+        if not n.isdigit() or int(n) == me:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % n, "rb") as f:
+                cmd = f.read()
+            with open("/proc/%s/stat" % n) as f:
+                st = f.read()
+            ppid = int(st.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if LOADER.encode() not in cmd:
+            continue
+        owner = 0
+        try:
+            with open("/proc/%s/environ" % n, "rb") as f:
+                for kv in f.read().split(b"\0"):
+                    if kv.startswith(b"MS_UI_SCRIPT_PID="):
+                        owner = int(kv.split(b"=", 1)[1] or 0)
+        except (OSError, ValueError):
+            pass
+        try:
+            mine = int(os.environ.get("MS_UI_SCRIPT_PID", "0") or 0)
+        except ValueError:
+            mine = 0
+        if (ppid == 1 or (owner > 1 and not pid_alive(owner))
+                or (mine > 1 and owner != mine and same_tty(int(n), rdev))):
+            # gone script, or a window of another run (older version included)
+            # drawing on our own screen: two windows there = two mouse cursors
+            try:
+                os.kill(int(n), signal.SIGTERM)
+            except OSError:
+                pass
+
+
+class MouseOwner:
+    """only the newest window shows and uses the mouse cursor: a window
+    opened while another one is still running (e.g. a question during a
+    progress bar) takes the mouse, and gives it back when it closes"""
+
+    def __init__(self):
+        self.path = os.environ.get("MS_MOUSE_OWNER", "/tmp/msui_mouse.owner")
+        self.prev = 0
+        self.last = 0.0
+        self.ok = True
+        try:
+            with open(self.path) as f:
+                self.prev = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            self.prev = 0
+        self.write(os.getpid())
+
+    def write(self, pid):
+        try:
+            tmp = "%s.%d" % (self.path, os.getpid())
+            with open(tmp, "w") as f:
+                f.write("%d\n" % pid)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def mine(self):
+        now = time.time()
+        if now - self.last < 0.2:
+            return self.ok
+        self.last = now
+        try:
+            with open(self.path) as f:
+                pid = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            pid = 0
+        self.ok = pid in (0, os.getpid()) or not pid_alive(pid)
+        if self.ok and pid != os.getpid():
+            self.write(os.getpid())
+        return self.ok
+
+    def release(self):
+        try:
+            with open(self.path) as f:
+                pid = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return
+        if pid != os.getpid():
+            return
+        if self.prev and self.prev != os.getpid() and pid_alive(self.prev):
+            self.write(self.prev)
+        else:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+
+def vt_number(fds):
+    """number of the Linux console the window is on (2 = /dev/tty2). When it can
+    not be told from the terminal itself: the console on the screen, else 0."""
+    for fd in fds:
+        try:
+            rd = os.fstat(fd).st_rdev
+            if os.isatty(fd) and os.major(rd) == 4 and 0 < os.minor(rd) < 64:
+                return os.minor(rd)
+        except OSError:
+            pass
+    try:
+        with open("/sys/class/tty/tty0/active") as f:
+            m = re.match(r"tty([0-9]+)$", f.read().strip())
+        return int(m.group(1)) if m else 0
+    except OSError:
+        return 0
+
+
+class GpmQuiet:
+    """keeps gpm (the console mouse daemon) quiet while a window is open.
+
+    gpm draws its own pointer on the Linux console, selects text with the left
+    button and pastes it (as typed keys!) with the others. It never hands clicks
+    to the console. A program that connects to its socket /dev/gpmctl gets the
+    mouse for its own console instead. We ask for no events (eventMask 0) and
+    pass none on (defaultMask 0): gpm then does nothing at all on this console,
+    and writes nothing to us. The mouse is read by us as without gpm. When the
+    connection is closed, also because we were killed, gpm goes on as before."""
+
+    def __init__(self, vc):
+        self.sock = None
+        path = os.environ.get("MS_GPM_SOCKET", "/dev/gpmctl")
+        if not path or not os.path.exists(path):
+            return
+        so = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            so.settimeout(0.5)
+            so.connect(path)
+            # Gpm_Connect: eventMask, defaultMask, minMod, maxMod, pid, vc
+            so.sendall(struct.pack("=HHHHii", 0, 0, 0, 0xFFFF, os.getpid(), vc))
+            so.setblocking(False)
+            self.sock = so
+        except OSError:
+            so.close()
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def drain(self):
+        """called when the socket is readable: normally gpm has gone away"""
+        try:
+            if self.sock.recv(4096):
+                return
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            pass
+        self.close()
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
+VIRTUAL_MICE = re.compile(r"mrext|virtual|uinput|touchpad|remote", re.I)
+
+
+def mouse_paths():
+    """the real mice only. /dev/input/mice mixes in every mouse, also virtual
+    ones made by other programs (MiSTer Extensions "mrext-mouse" and
+    "mrext-touchpad"): their events moved the pointer as well. So each real
+    mouse is read from its own /dev/input/mouseN; /dev/input/mice only when no
+    real mouse is listed."""
+    if os.environ.get("MS_MOUSE", "1") == "0":
+        return []
+    if os.environ.get("MS_MOUSE_DEV"):
+        return [os.environ["MS_MOUSE_DEV"]]
+    d = os.environ.get("MS_INPUT_DIR", "/dev/input")
+    out = []
+    try:
+        with open(os.environ.get("MS_INPUT_DEVICES", "/proc/bus/input/devices"), errors="replace") as f:
+            blocks = f.read().split("\n\n")
+    except OSError:
+        blocks = []
+    for b in blocks:
+        m = re.search(r'^N: Name="(.*)"', b, re.M)
+        h = re.search(r"^H: Handlers=(.*)$", b, re.M)
+        if not m or not h or VIRTUAL_MICE.search(m.group(1)):
+            continue
+        for hd in h.group(1).split():
+            if re.match(r"mouse[0-9]+$", hd) and os.path.exists(os.path.join(d, hd)):
+                out.append(os.path.join(d, hd))
+    return out or [os.path.join(d, "mice")]
+
+
+class Mouse:
+    """one USB mouse (PS/2 protocol of /dev/input/mouseN or mice, IntelliMouse wheel when possible)."""
+
+    def __init__(self, path=None):
+        self.fd = None
+        self.psz = 3
+        self.buf = b""
+        self.btn = 0
+        self.fx = self.fy = 0
+        sp = os.environ.get("MS_MOUSE_SPEED", "3")
+        sp = int(sp) if sp in ("1", "2", "3", "4", "5") else 3
+        self.sx = (14, 10, 7, 5, 3)[sp - 1]
+        self.sy = self.sx * 2
+        if path is None:
+            return
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            try:
+                self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                return
+            except OSError:
+                self.fd = None
+                return
+        if os.environ.get("MS_MOUSE_IMPS", "1") == "1":
+            self._imps()
+
+    def _imps(self):
+        # IntelliMouse handshake: sample rate 200,100,80 then "get id" -> 3 = wheel
+        try:
+            os.write(self.fd, bytes([0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2]))
+        except OSError:
+            return
+        got = b""
+        end = time.time() + 0.3
+        while time.time() < end and len(got) < 8:
+            r, _, _ = select.select([self.fd], [], [], 0.05)
+            if r:
+                try:
+                    got += os.read(self.fd, 8 - len(got))
+                except OSError:
+                    break
+        if got[:7] == b"\xfa" * 7 and len(got) >= 8 and got[7] in (3, 4):
+            self.psz = 4
+        elif got[:7] == b"\xfa" * 7 and len(got) >= 8:
+            self.psz = 3
+        else:
+            self.buf = b""   # unexpected answer: keep the plain 3 byte protocol
+
+    def read(self, ui):
+        """-> list of events ('move'|'down'|'up'|'wheel', button/delta)"""
+        ev = []
+        try:
+            data = os.read(self.fd, 4096)
+        except (OSError, TypeError):
+            return ev
+        if not data:
+            return ev
+        self.buf += data
+        while len(self.buf) >= self.psz:
+            b0 = self.buf[0]
+            if not b0 & 0x08:         # not the first byte of a packet: resync
+                self.buf = self.buf[1:]
+                continue
+            pk, self.buf = self.buf[:self.psz], self.buf[self.psz:]
+            dx = pk[1] - 256 if b0 & 0x10 else pk[1]
+            dy = pk[2] - 256 if b0 & 0x20 else pk[2]
+            if self.psz == 4:
+                w = pk[3] & 0x0F
+                if w & 0x08:
+                    w -= 16
+                if w:
+                    ev.append(("wheel", 1 if w > 0 else -1))
+            if dx or dy:
+                self.fx += dx
+                self.fy -= dy
+                mx = int(self.fx / self.sx)
+                my = int(self.fy / self.sy)
+                if mx or my:
+                    self.fx -= mx * self.sx
+                    self.fy -= my * self.sy
+                    ui.move_mouse(ui.mx + mx, ui.my + my)
+                    ev.append(("move", 0))
+            nb = b0 & 0x07
+            for bit, name in ((1, 1), (2, 3), (4, 2)):
+                if nb & bit and not self.btn & bit:
+                    ev.append(("down", name))
+                elif self.btn & bit and not nb & bit:
+                    ev.append(("up", name))
+            self.btn = nb
+        return ev
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+
+
+def fbcon_blink(v):
+    """set the Linux framebuffer console cursor blink (0/1); -> old value or None"""
+    path = os.environ.get("MS_FBCON_BLINK", "/sys/class/graphics/fbcon/cursor_blink")
+    try:
+        with open(path) as f:
+            old = f.read().strip()
+        with open(path, "w") as f:
+            f.write("%s\n" % v)
+        return old
+    except OSError:
+        return None
+
+
+def is_vt(fd):
+    """True on a Linux virtual console (/dev/ttyN, e.g. tty2 on the MiSTer)"""
+    try:
+        return re.match(r"/dev/tty[0-9]+$", os.ttyname(fd)) is not None
+    except OSError:
+        return False
+
+
+def open_tty():
+    """the terminal to draw on and read keys from.
+    /dev/tty needs a controlling terminal: scripts started from the MiSTer menu
+    (agetty on tty2) may have none (ENXIO), so fall back to the terminal that
+    stdin / stdout / fd 3 are connected to (e.g. /dev/tty2)."""
+    path = os.environ.get("MS_UI_TTY", "")
+    if path:
+        return os.open(path, os.O_RDWR | os.O_NOCTTY)
+    try:
+        return os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as e:
+        first = e
+    for fd in (0, 1, 3, 2):
+        try:
+            if not os.isatty(fd):
+                continue
+        except OSError:
+            continue
+        try:
+            return os.open(os.ttyname(fd), os.O_RDWR | os.O_NOCTTY)
+        except OSError:
+            pass
+        try:
+            if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR:
+                return os.dup(fd)
+        except OSError:
+            pass
+    raise first
+
+
+A_KEYF = (1, 0, True)       # the "F" of the function keys: bright red on black
+A_KEYN = (7, 0, True)       # the number: white on black
+
+
+def draw_keybar(ui, keys, y, a_label):
+    """bottom bar "F1Aiuto F2Disco ...": red F, white number, label; the free
+    space is spread between the keys. -> [(x, width, "fN")] for mouse clicks"""
+    cols = ui.cols
+    ui.fill(0, y, cols, 1, a_label)
+    need = sum(1 + len(n) + len(label) for n, label in keys)
+    spare = max(0, cols - need)
+    rects = []
+    x = 0
+    for i, (n, label) in enumerate(keys):
+        w = 1 + len(n) + len(label) + spare // len(keys) + (1 if i < spare % len(keys) else 0)
+        w = min(w, cols - x)
+        if w <= 0:
+            break
+        ui.put(x, y, "F", A_KEYF, w)
+        ui.put(x + 1, y, n, A_KEYN, max(0, w - 1))
+        ui.put(x + 1 + len(n), y, label, a_label, max(0, w - 1 - len(n)))
+        rects.append((x, w, "f" + n))
+        x += w
+    return rects
+
+
+# ----------------------------------------------------------------------------
+class UI:
+    def __init__(self):
+        self.fd = open_tty()
+        self.old = termios.tcgetattr(self.fd)
+        new = termios.tcgetattr(self.fd)
+        new[0] &= ~(termios.IXON | termios.ICRNL | termios.INLCR | termios.IGNCR | termios.ISTRIP | termios.BRKINT)
+        new[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN)
+        new[6][termios.VMIN] = 0
+        new[6][termios.VTIME] = 0
+        termios.tcsetattr(self.fd, termios.TCSANOW, new)
+        self.linux = os.environ.get("TERM", "") == "linux" or is_vt(self.fd)
+        self.ascii = ascii_mode()
+        self.rows, self.cols = self.size()
+        self.prev = None
+        self.inbuf = ""
+        self.pending = b""
+        self.mx, self.my = self.cols // 2, self.rows // 2
+        self.mouse_seen = False
+        self.bg = None              # callable drawing what lies behind a modal window
+        self.ppid = os.getppid()
+        try:
+            self.script_pid = int(os.environ.get("MS_UI_SCRIPT_PID", "0"))
+        except ValueError:
+            self.script_pid = 0
+        rdev = set()
+        for f in (self.fd, 0, 1):
+            try:
+                if os.isatty(f):
+                    rdev.add(os.fstat(f).st_rdev)
+            except OSError:
+                pass
+        rdev.discard(os.makedev(5, 0))       # /dev/tty itself says nothing
+        rdev.discard(0)
+        kill_orphans(rdev)
+        self.mice = [mo for mo in (Mouse(p) for p in mouse_paths()) if mo.fd is not None]
+        self.owner = MouseOwner() if self.mice else None
+        # only when we have a mouse to read ourselves, else gpm keeps its pointer
+        self.gpm = GpmQuiet(vt_number((self.fd, 0, 1))) if self.linux and self.mice else None
+        self.last_click = (0, -1, -1)
+        start = ESC + "[0m" + ESC + "[?25l"
+        if self.linux:
+            start += ESC + "]P5FFB347"          # palette 5 (magenta) = light orange
+            start += ESC + "[?1c"               # console cursor shape "none": only our cursors are seen
+            self.blink_old = fbcon_blink(0)
+        else:
+            start += ESC + "[?1000h" + ESC + "[?1002h" + ESC + "[?1006h"
+        self.write(start)
+        self.clear_buf()
+
+    def size(self):
+        try:
+            r, c, _, _ = struct.unpack("hhhh", fcntl.ioctl(self.fd, termios.TIOCGWINSZ, b"\0" * 8))
+        except OSError:
+            r = c = 0
+        if r < 10 or c < 40:
+            r, c = 25, 80
+        return r, c
+
+    def write(self, s):
+        b = s.encode("utf-8", "replace")
+        while b:
+            try:
+                n = os.write(self.fd, b)
+            except BlockingIOError:
+                time.sleep(0.01)
+                continue
+            b = b[n:]
+
+    def close(self, clear=False):
+        end = ESC + "[0m"
+        if self.linux:
+            end += ESC + "]R" + ESC + "[?0c"
+            if getattr(self, "blink_old", None) is not None:
+                fbcon_blink(self.blink_old)
+                self.blink_old = None
+        else:
+            end += ESC + "[?1006l" + ESC + "[?1002l" + ESC + "[?1000l"
+        if clear:
+            end += ESC + "[2J" + ESC + "[H"
+        else:
+            end += ESC + "[%d;1H" % self.rows
+        end += ESC + "[?25h"
+        try:
+            self.write(end)
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+        except OSError:
+            pass
+        for mo in self.mice:
+            mo.close()
+        if self.gpm is not None:
+            self.gpm.close()
+        if self.owner is not None:
+            self.owner.release()
+
+    # ---- screen buffer
+    def clear_buf(self):
+        self.caret = None           # (x, y) of a text caret drawn by a widget
+        self.buf = [[(" ", A_SCREEN) for _ in range(self.cols)] for _ in range(self.rows)]
+        if self.bg is not None:
+            self.bg()
+
+    def put(self, x, y, s, a, maxw=None):
+        if y < 0 or y >= self.rows:
+            return
+        if maxw is not None:
+            s = s[:max(0, maxw)]
+        row = self.buf[y]
+        for i, ch in enumerate(s):
+            xx = x + i
+            if 0 <= xx < self.cols:
+                if ch < " " or ch == "\x7f":
+                    ch = " "
+                row[xx] = (ch, a)
+
+    def fill(self, x, y, w, h, a, ch=" "):
+        for yy in range(y, y + h):
+            self.put(x, yy, ch * w, a)
+
+    def hl(self):
+        return "-" if self.ascii else "\u2500"
+
+    def box(self, x, y, w, h, a1, a2, title=""):
+        if self.ascii:
+            tl, tr, bl, br, hz, vt = "+", "+", "+", "+", "-", "|"
+        else:
+            tl, tr, bl, br, hz, vt = "\u250c", "\u2510", "\u2514", "\u2518", "\u2500", "\u2502"
+        self.put(x, y, tl + hz * (w - 2), a1)
+        self.put(x + w - 1, y, tr, a2)
+        for yy in range(y + 1, y + h - 1):
+            self.put(x, yy, vt, a1)
+            self.put(x + w - 1, yy, vt, a2)
+        self.put(x, y + h - 1, bl, a1)
+        self.put(x + 1, y + h - 1, hz * (w - 2) + br, a2)
+        if title:
+            t = " " + title[:w - 6] + " "
+            self.put(x + (w - len(t)) // 2, y, t, A_TITLE)
+
+    def window(self, x, y, w, h, title):
+        self.fill(x, y, w, h, A_WIN)
+        self.box(x, y, w, h, A_BORDER, A_BORDER2, title)
+        for yy in range(y + 1, y + h + 1):           # shadow
+            self.put(x + w, yy, "  ", A_SHADOW)
+        self.put(x + 2, y + h, " " * w, A_SHADOW)
+
+    def sgr(self, a):
+        fg, bg, bold = a
+        s = ESC + "[0"
+        if bold:
+            s += ";1"
+        s += ";3%d" % (0 if fg == 8 else fg)
+        if bg == 8:
+            s += ";45" if self.linux else ";48;5;215"
+        else:
+            s += ";4%d" % bg
+        return s + "m"
+
+    def flush(self):
+        rows = [list(r) for r in self.buf]
+        if self.owner is not None and not self.owner.mine():
+            self.mouse_seen = False          # another window has the mouse now
+        if self.mouse_seen and 0 <= self.my < self.rows and 0 <= self.mx < self.cols:
+            ch, _ = rows[self.my][self.mx]
+            rows[self.my][self.mx] = (ch, A_CUR)
+        rows = [tuple(r) for r in rows]
+        out = []
+        for y, row in enumerate(rows):
+            if self.prev is not None and self.prev[y] == row:
+                continue
+            out.append(ESC + "[%d;1H" % (y + 1))
+            cur = None
+            for ch, a in row:
+                if a != cur:
+                    out.append(self.sgr(a))
+                    cur = a
+                out.append(ch)
+        # the terminal's own cursor stays hidden and parked: on the text caret,
+        # else still in the bottom right corner. It never follows the mouse: the
+        # MiSTer console redraws it late (blink timer), which looked like a second
+        # mouse pointer trailing behind ours
+        if self.caret is not None:
+            px, py = self.caret
+        else:
+            px, py = self.cols - 1, self.rows - 1
+        px = max(0, min(self.cols - 1, px))
+        py = max(0, min(self.rows - 1, py))
+        if out or (px, py) != getattr(self, "parked", None):
+            out.append(ESC + "[0m" + ESC + "[?25l" + ESC + "[%d;%dH" % (py + 1, px + 1))
+            self.write("".join(out))
+            self.parked = (px, py)
+        self.prev = rows
+
+    def resized(self):
+        r, c = self.size()
+        if (r, c) != (self.rows, self.cols):
+            self.rows, self.cols = r, c
+            self.prev = None
+            self.mx = min(self.mx, c - 1)
+            self.my = min(self.my, r - 1)
+            return True
+        return False
+
+    def move_mouse(self, x, y):
+        self.mx = max(0, min(self.cols - 1, x))
+        self.my = max(0, min(self.rows - 1, y))
+        self.mouse_seen = True
+
+    # ---- input
+    def events(self, timeout):
+        """-> list of events: ('key', name|char) or ('mouse', kind, button, x, y)"""
+        fds = [self.fd]
+        fds += [mo.fd for mo in self.mice]
+        if self.gpm is not None and self.gpm.sock is not None:
+            fds.append(self.gpm)
+        try:
+            r, _, _ = select.select(fds, [], [], timeout)
+        except InterruptedError:
+            return []
+        ev = []
+        if os.getppid() != self.ppid or (self.script_pid > 1 and not pid_alive(self.script_pid)):
+            # the script is gone: never stay behind (it would keep the mouse and the keys)
+            self.close()
+            os._exit(255)
+        if self.gpm in r:
+            self.gpm.drain()
+        for mo in self.mice:
+            if mo.fd not in r:
+                continue
+            mev = mo.read(self)
+            if self.owner is None or self.owner.mine():
+                for kind, b in mev:
+                    ev.append(self._mouse_ev(kind, b, self.mx, self.my))
+        if self.fd in r:
+            try:
+                data = os.read(self.fd, 1024)
+            except OSError:
+                data = b""
+            if data:
+                self.pending += data
+                try:
+                    txt = self.pending.decode("utf-8")
+                    self.pending = b""
+                except UnicodeDecodeError as e:
+                    if e.reason == "unexpected end of data":
+                        txt = self.pending[:e.start].decode("utf-8", "replace")
+                        self.pending = self.pending[e.start:]
+                    else:
+                        txt = self.pending.decode("utf-8", "replace")
+                        self.pending = b""
+                self.inbuf += txt
+        ev += self._parse_keys()
+        # pressing the wheel (middle button) does nothing: the wheel only scrolls
+        return [e for e in ev if not (e[0] == "mouse" and e[1] in ("down", "up", "dbl") and e[2] == 2)]
+
+    def _mouse_ev(self, kind, b, x, y):
+        if kind == "down" and b == 1:
+            now = time.time()
+            t, lx, ly = self.last_click
+            self.last_click = (now, x, y)
+            if now - t < 0.45 and (lx, ly) == (x, y):
+                self.last_click = (0, -1, -1)
+                return ("mouse", "dbl", 1, x, y)
+        return ("mouse", kind, b, x, y)
+
+    def _parse_keys(self):
+        ev = []
+        s = self.inbuf
+        while s:
+            c = s[0]
+            if c != ESC:
+                s = s[1:]
+                if c in ("\r", "\n"):
+                    ev.append(("key", "enter"))
+                elif c == "\t":
+                    ev.append(("key", "tab"))
+                elif c in ("\x7f", "\x08"):
+                    ev.append(("key", "bs"))
+                elif c == "\x03":
+                    ev.append(("key", "esc"))
+                elif c == "\x15":
+                    ev.append(("key", "ctrl-u"))
+                elif c < " ":
+                    ev.append(("key", "ctrl-" + chr(ord(c) + 96)))
+                else:
+                    ev.append(("key", c))
+                continue
+            rest = s[1:]
+            m = SGR_RE.match(rest)
+            if m:
+                s = rest[m.end():]
+                b, x, y, t = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1, m.group(4)
+                self.move_mouse(x, y)
+                if b & 128 or (b & 64 and b & 2):
+                    # side buttons (back / forward) and the sideways wheel: ignored,
+                    # only the left / right buttons and the up / down wheel are used
+                    ev.append(("mouse", "move", 0, x, y))
+                elif b & 64:
+                    ev.append(self._mouse_ev("wheel", -1 if b & 1 else 1, x, y))
+                elif b & 32:
+                    ev.append(("mouse", "move", 0, x, y))
+                else:
+                    btn = (1, 2, 3)[b & 3] if b & 3 != 3 else 1
+                    ev.append(self._mouse_ev("down" if t == "M" else "up", btn, x, y))
+                continue
+            best = None
+            for k in KEYS:
+                if rest.startswith(k) and (best is None or len(k) > len(best)):
+                    best = k
+            if best:
+                ev.append(("key", KEYS[best]))
+                s = rest[len(best):]
+                continue
+            if rest == "" or rest in KEY_PREFIXES or rest.startswith("[<"):
+                # maybe an incomplete sequence: wait a moment for the rest
+                r, _, _ = select.select([self.fd], [], [], 0.06)
+                if r:
+                    try:
+                        more = os.read(self.fd, 1024).decode("utf-8", "replace")
+                    except OSError:
+                        more = ""
+                    if more:
+                        s += more
+                        continue
+            ev.append(("key", "esc"))
+            s = rest
+        self.inbuf = ""
+        return ev
+
+
+# ----------------------------------------------------------------------------
+def fix_text(t):
+    t = t.replace("\\n", "\n").replace("\t", "        ")
+    return t
+
+
+def wrap(text, width):
+    out = []
+    for para in fix_text(text).split("\n"):
+        line = ""
+        for word in para.split(" "):
+            while len(word) > width:
+                if line:
+                    out.append(line)
+                    line = ""
+                out.append(word[:width])
+                word = word[width:]
+            if not line:
+                line = word
+            elif len(line) + 1 + len(word) <= width:
+                line += " " + word
+            else:
+                out.append(line)
+                line = word
+        out.append(line)
+    return out
+
+
+class Buttons:
+    def __init__(self, labels):
+        self.labels = labels           # [(label, code)]
+        self.sel = 0
+        self.rects = []
+
+    def draw(self, ui, x, y, w, focus=True):
+        n = len(self.labels)
+        bw = [len(l) + 4 for l, _ in self.labels]
+        gap = max(2, (w - sum(bw)) // (n + 1))
+        tot = sum(bw) + gap * (n - 1)
+        xx = x + max(0, (w - tot) // 2)
+        self.rects = []
+        for i, (l, code) in enumerate(self.labels):
+            on = focus and i == self.sel
+            a = A_BTN_ON if on else A_BTN
+            ui.put(xx, y, "<" + " " + l + " " + ">", a)
+            ui.put(xx + 2, y, l[:1], A_BTN_KEY_ON if on else A_BTN_KEY)
+            self.rects.append((xx, y, bw[i], code))
+            xx += bw[i] + gap
+
+    def hit(self, x, y):
+        for i, (bx, by, bw, code) in enumerate(self.rects):
+            if y == by and bx <= x < bx + bw:
+                return i
+        return -1
+
+    def hotkey(self, ch):
+        for i, (l, _) in enumerate(self.labels):
+            if l[:1].lower() == ch.lower():
+                return i
+        return -1
+
+
+class Base:
+    """Common window: title, text (scrollable), buttons."""
+
+    def __init__(self, ui, opts, text, h, w):
+        self.ui = ui
+        self.o = opts
+        self.title = opts.get("title", "")
+        self.text = text
+        self.req_h, self.req_w = h, w
+        self.deadline = None
+        if opts.get("timeout"):
+            try:
+                self.deadline = time.time() + int(opts["timeout"])
+            except ValueError:
+                pass
+        self.tscroll = 0
+
+    def need(self, w):
+        return None             # rows the content needs (None = keep the requested height)
+
+    def geom(self, min_h=6):
+        ui = self.ui
+        w = self.req_w if self.req_w > 0 else 76
+        w = max(30, min(w, ui.cols - 4))
+        h = self.req_h if self.req_h > 0 else 20
+        n = self.need(w)
+        if n is not None:
+            h = min(h, n)       # no big empty windows (easier to read on a CRT)
+        h = max(min_h, min(h, ui.rows - 2))
+        x = (ui.cols - w) // 2
+        y = max(0, (ui.rows - h) // 2 - 1)
+        return x, y, w, h
+
+    def run(self):
+        ui = self.ui
+        while True:
+            ui.resized()
+            ui.clear_buf()
+            self.draw()
+            ui.flush()
+            to = 0.5
+            if self.deadline is not None:
+                left = self.deadline - time.time()
+                if left <= 0:
+                    raise Quit(255)
+                to = min(to, left)
+            for ev in ui.events(to):
+                r = self.handle(ev)
+                if r is not None:
+                    return r
+
+    def draw_text(self, x, y, w, maxh):
+        lines = wrap(self.text, w)
+        self.tlines = len(lines)
+        self.tmax = max(0, len(lines) - maxh)
+        self.tscroll = max(0, min(self.tscroll, self.tmax))
+        for i, l in enumerate(lines[self.tscroll:self.tscroll + maxh]):
+            self.ui.put(x, y + i, l, A_WIN, w)
+        if self.tscroll > 0:
+            self.ui.put(x + w - 5, y, "(-)", A_ARROW)
+        if self.tscroll < self.tmax:
+            self.ui.put(x + w - 5, y + maxh - 1, "(+)", A_ARROW)
+        self.trect = (x, y, w, maxh)
+
+    def scroll_text(self, ev):
+        if ev[0] == "key" and ev[1] in ("up", "down", "pgup", "pgdn") and getattr(self, "tmax", 0) > 0:
+            d = {"up": -1, "down": 1, "pgup": -5, "pgdn": 5}[ev[1]]
+            self.tscroll = max(0, min(self.tmax, self.tscroll + d))
+            return True
+        if ev[0] == "mouse" and ev[1] == "wheel":
+            self.tscroll = max(0, min(getattr(self, "tmax", 0), self.tscroll - ev[2] * 3))
+            return True
+        return False
+
+
+class MsgBox(Base):
+    def __init__(self, ui, opts, text, h, w, kind):
+        Base.__init__(self, ui, opts, text, h, w)
+        self.kind = kind
+        if kind == "yesno":
+            self.btn = Buttons([(opts.get("yes-label", "Si" if ui.ascii else "S\u00ec"), 0), (opts.get("no-label", "No"), 1)])
+            if opts.get("defaultno"):
+                self.btn.sel = 1
+        else:
+            self.btn = Buttons([(opts.get("ok-label", "OK"), 0)])
+
+    def need(self, w):
+        n = len(wrap(self.text, w - 4))
+        return n + 2 if self.kind == "infobox" else n + 4
+
+    def draw(self):
+        x, y, w, h = self.geom(min_h=3 if self.kind == "infobox" else 6)
+        ui = self.ui
+        ui.window(x, y, w, h, self.title)
+        if self.kind == "infobox":
+            self.draw_text(x + 2, y + 1, w - 4, h - 2)
+            return
+        self.draw_text(x + 2, y + 1, w - 4, h - 4)
+        ui.put(x + 1, y + h - 3, ui.hl() * (w - 2), A_BORDER2)
+        self.btn.draw(ui, x + 1, y + h - 2, w - 2)
+        if self.deadline is not None:
+            ui.put(x + w - 8, y + h - 1, " %3ds " % max(0, int(self.deadline - time.time() + 0.99)), A_TITLE)
+
+    def handle(self, ev):
+        if self.scroll_text(ev):
+            return None
+        if ev[0] == "key":
+            k = ev[1]
+            if k == "enter" or k == " ":
+                raise Quit(self.btn.labels[self.btn.sel][1])
+            if k == "esc":
+                raise Quit(255)
+            if k in ("left", "btab"):
+                self.btn.sel = (self.btn.sel - 1) % len(self.btn.labels)
+            elif k in ("right", "tab"):
+                self.btn.sel = (self.btn.sel + 1) % len(self.btn.labels)
+            elif len(k) == 1:
+                i = self.btn.hotkey(k)
+                if i >= 0:
+                    raise Quit(self.btn.labels[i][1])
+        elif ev[0] == "mouse" and ev[1] in ("down", "dbl") and ev[2] == 1:
+            i = self.btn.hit(ev[3], ev[4])
+            if i >= 0:
+                self.btn.sel = i
+                raise Quit(self.btn.labels[i][1])
+        elif ev[0] == "mouse" and ev[1] == "down" and ev[2] == 3:
+            raise Quit(255)
+        return None
+
+
+class ListBox(Base):
+    """--menu and --checklist"""
+
+    def __init__(self, ui, opts, text, h, w, lh, items, check):
+        Base.__init__(self, ui, opts, text, h, w)
+        self.items = items              # [tag, label, on]
+        self.check = check
+        self.req_lh = lh
+        self.sel = 0
+        self.top = 0
+        self.focus = 0                  # 0 = list, 1 = buttons
+        self.clicked = -1               # item chosen by a previous click (a 2nd click confirms it)
+        di = opts.get("default-item")
+        if di is not None:
+            for i, it in enumerate(items):
+                if it[0] == di:
+                    self.sel = i
+        self.btn = Buttons([(opts.get("ok-label", "OK"), 0), (opts.get("cancel-label", "Annulla"), 1)])
+
+    def need(self, w):
+        lh = min(len(self.items), self.req_lh if self.req_lh > 0 else len(self.items))
+        return len(wrap(self.text, w - 4)) + max(1, lh) + 6
+
+    def draw(self):
+        ui = self.ui
+        x, y, w, h = self.geom(min_h=8)
+        ui.window(x, y, w, h, self.title)
+        tl = wrap(self.text, w - 4)
+        avail = h - 4 - 2                # minus buttons area and list border
+        lh = min(len(self.items), self.req_lh if self.req_lh > 0 else len(self.items))
+        th = len(tl)
+        if th + lh > avail:
+            th = max(1, min(th, avail - max(3, min(lh, avail - 1))))
+            lh = max(1, avail - th)
+        lh = max(1, min(lh, avail - 1)) if avail > 1 else 1
+        self.draw_text(x + 2, y + 1, w - 4, th)
+        lw = w - 4
+        ly = y + 1 + th
+        ui.box(x + 2, ly, lw, lh + 2, A_BORDER2, A_BORDER)
+        tagw = max([len(it[0]) for it in self.items] + [1])
+        if self.check:
+            tagw = 0
+        self.lh = lh
+        self.sel = max(0, min(self.sel, len(self.items) - 1))
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + lh:
+            self.top = self.sel - lh + 1
+        self.rows = []
+        for i in range(lh):
+            n = self.top + i
+            if n >= len(self.items):
+                break
+            tag, label, on = self.items[n]
+            cur = (n == self.sel)
+            ya = ly + 1 + i
+            ia = A_ITEM_ON if cur and self.focus == 0 else A_ITEM
+            ui.fill(x + 3, ya, lw - 2, 1, A_ITEM)
+            if self.check:
+                mark = "[X]" if on else "[ ]"
+                ui.put(x + 4, ya, mark, A_TAG_ON if cur and self.focus == 0 else A_TAG)
+                ui.put(x + 8, ya, " " + label + " ", ia, lw - 8)
+            else:
+                ui.put(x + 4, ya, tag.ljust(tagw), A_TAG_ON if cur and self.focus == 0 else A_TAG)
+                ui.put(x + 4 + tagw + 1, ya, " " + label + " ", ia, lw - tagw - 5)
+            self.rows.append((ya, n))
+        if self.top > 0:
+            ui.put(x + lw - 4, ly, "(-)", A_ARROW)
+        if self.top + lh < len(self.items):
+            ui.put(x + lw - 4, ly + lh + 1, "(+)", A_ARROW)
+        self.lrect = (x + 3, ly + 1, lw - 2, lh)
+        ui.put(x + 1, y + h - 3, ui.hl() * (w - 2), A_BORDER2)
+        self.btn.draw(ui, x + 1, y + h - 2, w - 2, focus=True)
+
+    def result(self):
+        if self.check:
+            tags = [it[0] for it in self.items if it[2]]
+            if self.o.get("separate-output"):
+                return "".join(t + "\n" for t in tags)
+            return " ".join('"%s"' % t for t in tags)
+        return self.items[self.sel][0] if self.items else ""
+
+    def finish(self, code):
+        if code == 0:
+            raise Quit(0, self.result())
+        raise Quit(code)
+
+    def handle(self, ev):
+        n = len(self.items)
+        if ev[0] == "key":
+            k = ev[1]
+            if k == "esc":
+                raise Quit(255)
+            if k == "enter":
+                self.finish(self.btn.labels[self.btn.sel][1])
+            if k in ("left", "right", "tab", "btab"):
+                d = -1 if k in ("left", "btab") else 1
+                self.btn.sel = (self.btn.sel + d) % len(self.btn.labels)
+            elif k == "up":
+                self.sel = max(0, self.sel - 1)
+            elif k == "down":
+                self.sel = min(n - 1, self.sel + 1)
+            elif k == "pgup":
+                self.sel = max(0, self.sel - max(1, self.lh - 1))
+            elif k == "pgdn":
+                self.sel = min(n - 1, self.sel + max(1, self.lh - 1))
+            elif k == "home":
+                self.sel = 0
+            elif k == "end":
+                self.sel = n - 1
+            elif k == " " and self.check and n:
+                self.items[self.sel][2] = not self.items[self.sel][2]
+            elif len(k) == 1 and n:
+                # like dialog: a key selects the next item whose tag starts with it
+                kk = k.lower()
+                order = list(range(self.sel + 1, n)) + list(range(0, self.sel + 1))
+                key_of = (lambda it: it[1][:1]) if self.check else (lambda it: it[0][:1])
+                for i in order:
+                    if key_of(self.items[i]).lower() == kk:
+                        self.sel = i
+                        self.focus = 0
+                        break
+                else:
+                    i = self.btn.hotkey(k)
+                    if i >= 0:
+                        self.finish(self.btn.labels[i][1])
+            return None
+        if ev[0] == "mouse":
+            kind, b, mx, my = ev[1], ev[2], ev[3], ev[4]
+            if kind == "wheel":
+                self.sel = max(0, min(n - 1, self.sel - b))
+                return None
+            if kind in ("down", "dbl") and b == 3:
+                raise Quit(255)
+            if kind not in ("down", "dbl") or b != 1:
+                return None
+            i = self.btn.hit(mx, my)
+            if i >= 0:
+                self.btn.sel = i
+                self.finish(self.btn.labels[i][1])
+            lx, ly, lw, lh = self.lrect
+            if lx <= mx < lx + lw:
+                for ya, idx in self.rows:
+                    if ya == my:
+                        self.focus = 0
+                        if self.check:
+                            self.sel = idx
+                            self.items[idx][2] = not self.items[idx][2]
+                        elif kind == "dbl" or idx == self.clicked:
+                            self.sel = idx
+                            self.finish(0)
+                        else:
+                            self.sel = idx
+                            self.clicked = idx
+                        return None
+                if my == ly - 1 and self.top > 0:
+                    self.sel = max(0, self.top - 1)
+                elif my == ly + lh:
+                    self.sel = min(n - 1, self.top + lh)
+        return None
+
+
+class TextBox(Base):
+    def __init__(self, ui, opts, path, h, w):
+        try:
+            with open(path, "rb") as f:
+                data = f.read(4 * 1024 * 1024)
+            txt = data.decode("utf-8", "replace")
+        except OSError as e:
+            txt = "Impossibile leggere %s: %s" % (path, e.strerror)
+        txt = txt.replace("\r\n", "\n").expandtabs(8)
+        Base.__init__(self, ui, opts, "", h, w)
+        self.lines = txt.split("\n")
+        if self.lines and self.lines[-1] == "":
+            self.lines.pop()
+        self.top = 0
+        self.left = 0
+        self.btn = Buttons([(opts.get("exit-label", "Esci"), 0)])
+
+    def draw(self):
+        ui = self.ui
+        x, y, w, h = self.geom(min_h=8)
+        ui.window(x, y, w, h, self.title)
+        vh = h - 4
+        self.vh = vh
+        self.tmax = max(0, len(self.lines) - vh)
+        self.top = max(0, min(self.top, self.tmax))
+        for i, l in enumerate(self.lines[self.top:self.top + vh]):
+            ui.put(x + 2, y + 1 + i, l[self.left:self.left + w - 4], A_WIN)
+        pct = 100 if self.tmax == 0 else self.top * 100 // self.tmax
+        ui.put(x + 1, y + h - 3, ui.hl() * (w - 2), A_BORDER2)
+        ui.put(x + w - 8, y + h - 3, " %3d%% " % pct, A_TITLE)
+        self.btn.draw(ui, x + 1, y + h - 2, w - 2)
+
+    def handle(self, ev):
+        if ev[0] == "key":
+            k = ev[1]
+            d = {"up": -1, "down": 1, "pgup": -(self.vh - 1), "pgdn": self.vh - 1, " ": self.vh - 1}.get(k)
+            if d is not None:
+                self.top += d
+            elif k == "home" or k == "g":
+                self.top = 0
+            elif k == "end" or k == "G":
+                self.top = self.tmax
+            elif k == "left":
+                self.left = max(0, self.left - 8)
+            elif k == "right":
+                self.left += 8
+            elif k in ("enter", "esc", "e", "E", "q"):
+                raise Quit(0)
+        elif ev[0] == "mouse":
+            if ev[1] == "wheel":
+                self.top -= ev[2] * 3
+            elif ev[1] in ("down", "dbl") and ev[2] == 1 and self.btn.hit(ev[3], ev[4]) >= 0:
+                raise Quit(0)
+            elif ev[1] == "down" and ev[2] == 3:
+                raise Quit(0)
+        return None
+
+
+class Gauge(Base):
+    def __init__(self, ui, opts, text, h, w, pct):
+        Base.__init__(self, ui, opts, text, h, w)
+        self.pct = pct
+        self.inbuf = b""
+        self.block = None
+        os.set_blocking(0, False)
+
+    def draw(self):
+        ui = self.ui
+        x, y, w, h = self.geom(min_h=7)
+        ui.window(x, y, w, h, self.title)
+        self.draw_text(x + 2, y + 1, w - 4, h - 4)
+        bw = w - 8
+        bx, by = x + 4, y + h - 2
+        ui.box(bx - 1, by - 1, bw + 2, 3, A_BORDER2, A_BORDER) if h >= 7 else None
+        fill = bw * self.pct // 100
+        lab = "%d%%" % self.pct
+        bar = lab.center(bw)
+        for i, ch in enumerate(bar):
+            ui.put(bx + i, by, ch, A_BAR if i < fill else A_WIN)
+
+    def run(self):
+        ui = self.ui
+        eof = False
+        while not eof:
+            ui.resized()
+            ui.clear_buf()
+            self.draw()
+            ui.flush()
+            r, _, _ = select.select([0], [], [], 0.2)
+            if r:
+                try:
+                    d = os.read(0, 65536)
+                except BlockingIOError:
+                    d = b""
+                except OSError:
+                    d = b""
+                    eof = True
+                if r and not d:
+                    eof = True
+                self.inbuf += d
+                self.parse()
+            ui.events(0)          # keeps the mouse cursor moving
+        raise Quit(0)
+
+    def parse(self):
+        while b"\n" in self.inbuf:
+            line, self.inbuf = self.inbuf.split(b"\n", 1)
+            line = line.decode("utf-8", "replace")
+            if self.block is not None:
+                if line == "XXX":
+                    if self.block:
+                        try:
+                            self.pct = max(0, min(100, int(self.block[0])))
+                        except ValueError:
+                            pass
+                        self.text = "\n".join(self.block[1:])
+                    self.block = None
+                else:
+                    self.block.append(line)
+            elif line == "XXX":
+                self.block = []
+            else:
+                try:
+                    self.pct = max(0, min(100, int(line.strip())))
+                except ValueError:
+                    pass
+
+
+class Form(Base):
+    """--mixedform: label ly lx item iy ix flen ilen itype (bit 0 = hidden, bit 1 = read only)"""
+
+    def __init__(self, ui, opts, text, h, w, fh, fields):
+        Base.__init__(self, ui, opts, text, h, w)
+        self.fields = fields
+        self.cur = 0
+        self.focus = 0
+        for f in fields:
+            f["pos"] = len(f["val"])
+        labels = [(opts.get("ok-label", "OK"), 0)]
+        if opts.get("extra-button"):
+            labels.append((opts.get("extra-label", "Extra"), 3))
+        labels.append((opts.get("cancel-label", "Annulla"), 1))
+        self.btn = Buttons(labels)
+        self.editable = [i for i, f in enumerate(fields) if not f["type"] & 2]
+        if self.editable:
+            self.cur = self.editable[0]
+
+    def need(self, w):
+        maxfy = max([f["ly"] for f in self.fields] + [f["iy"] for f in self.fields] + [1])
+        return len(wrap(self.text, w - 4)) + maxfy + 5
+
+    def draw(self):
+        ui = self.ui
+        x, y, w, h = self.geom(min_h=8)
+        ui.window(x, y, w, h, self.title)
+        maxfy = max([f["ly"] for f in self.fields] + [f["iy"] for f in self.fields] + [1])
+        th = max(1, h - 5 - maxfy)
+        self.draw_text(x + 2, y + 1, w - 4, th)
+        fy0 = y + 1 + th
+        self.frects = []
+        for i, f in enumerate(self.fields):
+            ui.put(x + 1 + f["lx"], fy0 + f["ly"] - 1, f["label"], A_WIN)
+            fx, fyy = x + 1 + f["ix"], fy0 + f["iy"] - 1
+            fl = max(1, min(f["flen"], w - 2 - f["ix"]))
+            on = (i == self.cur and self.focus == 0)
+            a = A_FIELD if on else A_FIELD_OFF
+            v = f["val"]
+            shown = ("*" * len(v)) if f["type"] & 1 else v
+            if f["type"] & 1 and not self.o.get("insecure"):
+                shown = ""
+            off = max(0, f["pos"] - fl + 1) if on else 0
+            ui.put(fx, fyy, shown[off:off + fl].ljust(fl), a)
+            if on:
+                cx = fx + min(len(shown), f["pos"]) - off
+                if f["type"] & 1 and not self.o.get("insecure"):
+                    cx = fx
+                if cx < fx + fl:
+                    ch = ui.buf[fyy][cx][0] if 0 <= cx < ui.cols and 0 <= fyy < ui.rows else " "
+                    ui.put(cx, fyy, ch, A_TCUR)
+                    ui.caret = (cx, fyy)
+            self.frects.append((fx, fyy, fl, i))
+        ui.put(x + 1, y + h - 3, ui.hl() * (w - 2), A_BORDER2)
+        self.btn.draw(ui, x + 1, y + h - 2, w - 2, focus=self.focus == 1)
+
+    def result(self):
+        return "".join(f["val"] + "\n" for f in self.fields)
+
+    def press(self, code):
+        if code == 0 or code == 3:
+            raise Quit(code, self.result())
+        raise Quit(code)
+
+    def handle(self, ev):
+        f = self.fields[self.cur] if self.fields else None
+        if ev[0] == "key":
+            k = ev[1]
+            if k == "esc":
+                raise Quit(255)
+            if k == "enter":
+                self.press(self.btn.labels[self.btn.sel][1] if self.focus == 1 else 0)
+            if k == "tab":
+                if self.focus == 0:
+                    self.focus = 1
+                    self.btn.sel = 0
+                elif self.btn.sel < len(self.btn.labels) - 1:
+                    self.btn.sel += 1
+                else:
+                    self.focus = 0
+                return None
+            if k == "btab":
+                self.focus = 1 - self.focus
+                return None
+            if self.focus == 1:
+                if k in ("left", "right"):
+                    d = -1 if k == "left" else 1
+                    self.btn.sel = (self.btn.sel + d) % len(self.btn.labels)
+                elif k in ("up", "down"):
+                    self.focus = 0
+                return None
+            if f is None:
+                return None
+            if k in ("up", "down"):
+                if self.editable:
+                    i = self.editable.index(self.cur) if self.cur in self.editable else 0
+                    i = (i + (1 if k == "down" else -1)) % len(self.editable)
+                    self.cur = self.editable[i]
+            elif k == "left":
+                f["pos"] = max(0, f["pos"] - 1)
+            elif k == "right":
+                f["pos"] = min(len(f["val"]), f["pos"] + 1)
+            elif k == "home":
+                f["pos"] = 0
+            elif k == "end":
+                f["pos"] = len(f["val"])
+            elif k == "bs":
+                if f["pos"] > 0:
+                    f["val"] = f["val"][:f["pos"] - 1] + f["val"][f["pos"]:]
+                    f["pos"] -= 1
+            elif k == "del":
+                f["val"] = f["val"][:f["pos"]] + f["val"][f["pos"] + 1:]
+            elif k == "ctrl-u":
+                f["val"] = ""
+                f["pos"] = 0
+            elif len(k) == 1 and not f["type"] & 2 and len(f["val"]) < f["ilen"]:
+                f["val"] = f["val"][:f["pos"]] + k + f["val"][f["pos"]:]
+                f["pos"] += 1
+            return None
+        if ev[0] == "mouse" and ev[1] in ("down", "dbl"):
+            if ev[2] == 3:
+                raise Quit(255)
+            if ev[2] != 1:
+                return None
+            mx, my = ev[3], ev[4]
+            i = self.btn.hit(mx, my)
+            if i >= 0:
+                self.btn.sel = i
+                self.press(self.btn.labels[i][1])
+            for fx, fyy, fl, idx in self.frects:
+                if my == fyy and fx <= mx < fx + fl and idx in self.editable:
+                    self.cur = idx
+                    self.focus = 0
+                    ff = self.fields[idx]
+                    ff["pos"] = min(len(ff["val"]), mx - fx)
+        return None
+
+
+# ----------------------------------------------------------------------------
+WIDGETS = ("--msgbox", "--yesno", "--infobox", "--textbox", "--gauge", "--menu", "--checklist", "--mixedform")
+FLAG_OPTS = ("defaultno", "insecure", "separate-output", "extra-button", "no-collapse", "cr-wrap", "clear", "stdout")
+VAL_OPTS = ("title", "backtitle", "yes-label", "no-label", "ok-label", "cancel-label", "extra-label",
+            "exit-label", "timeout", "default-item", "colors")
+
+
+def to_int(s, d=0):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return d
+
+
+def parse(argv):
+    opts = {}
+    i = 0
+    widget = None
+    while i < len(argv):
+        a = argv[i]
+        if a in WIDGETS:
+            widget = a[2:]
+            i += 1
+            break
+        if a.startswith("--") and a[2:] in FLAG_OPTS:
+            opts[a[2:]] = True
+            i += 1
+        elif a.startswith("--") and a[2:] in VAL_OPTS and i + 1 < len(argv):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+        else:
+            i += 1          # unknown option: ignored
+    return opts, widget, argv[i:]
+
+
+def build(ui, opts, widget, a):
+    if widget in ("msgbox", "yesno", "infobox"):
+        return MsgBox(ui, opts, a[0] if a else "", to_int(a[1:2] and a[1]), to_int(a[2:3] and a[2]), widget)
+    if widget == "textbox":
+        return TextBox(ui, opts, a[0] if a else "", to_int(a[1:2] and a[1]), to_int(a[2:3] and a[2]))
+    if widget == "gauge":
+        return Gauge(ui, opts, a[0] if a else "", to_int(a[1:2] and a[1]), to_int(a[2:3] and a[2]),
+                     max(0, min(100, to_int(a[3] if len(a) > 3 else 0))))
+    if widget == "menu":
+        items = [[a[i], a[i + 1], False] for i in range(4, len(a) - 1, 2)]
+        return ListBox(ui, opts, a[0], to_int(a[1]), to_int(a[2]), to_int(a[3]), items, False)
+    if widget == "checklist":
+        items = [[a[i], a[i + 1], a[i + 2].lower() in ("on", "1", "yes")] for i in range(4, len(a) - 2, 3)]
+        return ListBox(ui, opts, a[0], to_int(a[1]), to_int(a[2]), to_int(a[3]), items, True)
+    if widget == "mixedform":
+        fields = []
+        for i in range(4, len(a) - 8, 9):
+            fields.append({"label": a[i], "ly": to_int(a[i + 1]), "lx": to_int(a[i + 2]), "val": a[i + 3],
+                           "iy": to_int(a[i + 4]), "ix": to_int(a[i + 5]), "flen": to_int(a[i + 6]),
+                           "ilen": to_int(a[i + 7]) or 128, "type": to_int(a[i + 8])})
+        return Form(ui, opts, a[0], to_int(a[1]), to_int(a[2]), to_int(a[3]), fields)
+    return None
+
+
+def main(argv):
+    if argv[:1] == ["--filemanager"]:
+        import msfm
+        return msfm.main(argv[1:])
+    if argv[:1] == ["--edit"] and len(argv) == 2:
+        import msed
+        return msed.main(argv[1:])
+    opts, widget, args = parse(argv)
+    if widget is None:
+        return 99
+    ui = UI()
+    code, out = 255, ""
+
+    def on_term(sig, frm):
+        raise Quit(255)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+    try:
+        w = build(ui, opts, widget, args)
+        if w is None:
+            code = 99
+        elif widget == "infobox":
+            ui.clear_buf()
+            w.draw()
+            ui.flush()
+            code = 0
+        else:
+            w.run()
+    except Quit as q:
+        code, out = q.code, q.out
+    finally:
+        ui.close(clear=(widget != "infobox" and opts.get("clear", False)))
+    if out:
+        sys.stderr.write(out)
+        sys.stderr.flush()
+    return code
+
+
+def entry():
+    """called by the script; an internal error never reaches stderr (that is the result channel)"""
+    try:
+        code = main(sys.argv[1:])
+    except Exception:
+        import traceback
+        log = os.environ.get("MS_UI_LOG", "")
+        if log:
+            try:
+                with open(log, "a") as f:
+                    f.write("msui: internal error\n" + traceback.format_exc())
+            except OSError:
+                pass
+        code = 99
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    entry()
+PYUIEOF
+read -r -d '' MS_PY_FM <<'PYFMEOF'
+# msfm: "Gestione risorse" - two panel file manager for MiSTer.
+# Left panel: micro SD, right panel: one USB device at a time (any panel can
+# switch device). Copy / cut / paste / delete / rename / new folder, text
+# viewer and editor, USB format. Every copy, move, delete and format is
+# confirmed with OK first. Mouse (msui) and keyboard.
+import os
+
+import time
+import stat
+import errno
+import hashlib
+
+import msui
+from msui import Quit, MsgBox, ListBox, Form, TextBox, Buttons, wrap
+
+A_PANEL = (7, 4, False)
+A_PANEL_HDR = (3, 4, True)
+A_PANEL_DIR = (7, 4, True)
+A_PANEL_SEL = (0, 6, False)
+A_PANEL_SEL_OFF = (0, 7, False)
+A_MARK = (3, 4, True)
+A_STATUS = (0, 6, False)
+A_KEYS = (0, 6, False)
+A_TOP = (0, 7, False)
+A_TOP_HI = (4, 7, True)
+
+CHUNK = 1024 * 1024
+TMP_PREFIX = ".msfm_tmp_"
+FAT_MAX = 4 * 1024 * 1024 * 1024 - 1
+# MiSTer system files on the SD: deleting / moving them needs a second confirmation
+SYSTEM_NAMES = {"linux", "mister", "menu.rbf", "mister.ini", "boot.rbf", "scripts", "config", "saves"}
+
+ERRS = {
+    errno.ENOSPC: "spazio esaurito sulla destinazione",
+    errno.EACCES: "permesso negato",
+    errno.EPERM: "operazione non permessa",
+    errno.EROFS: "disco in sola lettura",
+    errno.EIO: "errore di lettura/scrittura (disco rovinato o staccato?)",
+    errno.ENOENT: "file o cartella non trovato",
+    errno.EEXIST: "esiste gia'",
+    errno.ENAMETOOLONG: "nome troppo lungo",
+    errno.EINVAL: "nome non valido per questo disco (caratteri come : * ? \" < > | non sono ammessi su FAT/exFAT)",
+    errno.ENOTEMPTY: "cartella non vuota",
+    errno.EXDEV: "dischi diversi",
+    errno.EBUSY: "in uso",
+    errno.EFBIG: "file troppo grande per questo disco (FAT32: massimo 4 GB per file)",
+}
+
+
+def errtext(e):
+    if isinstance(e, OSError):
+        return ERRS.get(e.errno, e.strerror or str(e))
+    return str(e)
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            if u == "B":
+                return "%d B" % n
+            return ("%.1f %s" if n < 10 else "%.0f %s") % (n, u)
+        n /= 1024.0
+    return "?"
+
+
+def env_path(name, default):
+    return os.environ.get(name, default)
+
+
+# ----------------------------------------------------------------------------
+# devices
+def read_mounts():
+    res = []
+    try:
+        with open(env_path("MS_MOUNTS_FILE", "/proc/mounts")) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    res.append((p[0], p[1].replace("\\040", " "), p[2]))
+    except OSError:
+        pass
+    return res
+
+
+def devices():
+    """-> [(label, root, source_device, fstype)] : SD first, then each USB mount (a disk mounted twice once)"""
+    base = env_path("MS_BASE", "/media/fat")
+    media = env_path("MS_MEDIA", "/media")
+    mounts = read_mounts()
+    fs_of = {}
+    for src, mp, fs in mounts:
+        fs_of.setdefault(mp, (src, fs))
+    sd_src, sd_fs = fs_of.get(base, ("", ""))
+    res = [("SD interna", base, sd_src, sd_fs)]
+    seen = set()
+    usb = []
+    for src, mp, fs in mounts:
+        if not mp.startswith(media + "/usb"):
+            continue
+        n = mp[len(media) + 4:]
+        if not n.isdigit() or src in seen or not os.path.isdir(mp):
+            continue
+        seen.add(src)
+        usb.append((int(n), "USB %s" % n, mp, src, fs))
+    for _, label, mp, src, fs in sorted(usb):
+        res.append((label, mp, src, fs))
+    return res
+
+
+def fs_type(path):
+    """fstype of the mount holding path"""
+    best, fs = "", ""
+    rp = os.path.realpath(path)
+    for _, mp, t in read_mounts():
+        rmp = os.path.realpath(mp)
+        if (rp == rmp or rp.startswith(rmp.rstrip("/") + "/")) and len(rmp) > len(best):
+            best, fs = rmp, t
+    return fs
+
+
+def free_space(path):
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return -1
+
+
+def is_text_file(path):
+    """True for a text file (any extension or none): no NUL bytes, valid utf-8 or latin-1 text"""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(65536)
+    except OSError:
+        return False
+    if b"\0" in data:
+        return False
+    bad = sum(1 for b in data if b < 32 and b not in (9, 10, 12, 13, 27))
+    return bad == 0 or bad * 100 < len(data) // 100
+
+
+# ----------------------------------------------------------------------------
+class Entry:
+    __slots__ = ("name", "isdir", "size", "mtime", "islink")
+
+    def __init__(self, name, isdir, size, mtime, islink):
+        self.name, self.isdir, self.size, self.mtime, self.islink = name, isdir, size, mtime, islink
+
+
+class Panel:
+    def __init__(self, root, label):
+        self.set_root(root, label)
+
+    def set_root(self, root, label):
+        self.root = os.path.realpath(root)
+        self.label = label
+        self.cwd = self.root
+        self.cur = 0
+        self.top = 0
+        self.marked = set()
+        self.reload()
+
+    def inside(self, p):
+        rp = os.path.realpath(p)
+        return rp == self.root or rp.startswith(self.root.rstrip("/") + "/")
+
+    def reload(self, keep=None):
+        ents = []
+        err = ""
+        try:
+            names = os.listdir(self.cwd)
+        except OSError as e:
+            names = []
+            err = errtext(e)
+        for n in names:
+            if n.startswith(TMP_PREFIX):
+                continue
+            p = os.path.join(self.cwd, n)
+            try:
+                lst = os.lstat(p)
+            except OSError:
+                continue
+            islink = stat.S_ISLNK(lst.st_mode)
+            isdir = stat.S_ISDIR(lst.st_mode)
+            ents.append(Entry(n, isdir, 0 if isdir else lst.st_size, lst.st_mtime, islink))
+        ents.sort(key=lambda e: (not e.isdir, e.name.lower()))
+        if self.cwd != self.root:
+            ents.insert(0, Entry("..", True, 0, 0, False))
+        self.ents = ents
+        self.err = err
+        self.marked = set(n for n in self.marked if any(e.name == n for e in ents))
+        if keep is not None:
+            for i, e in enumerate(ents):
+                if e.name == keep:
+                    self.cur = i
+        self.cur = max(0, min(self.cur, len(ents) - 1))
+
+    def current(self):
+        return self.ents[self.cur] if self.ents else None
+
+    def chdir(self, path, keep=None):
+        if not self.inside(path) or not os.path.isdir(path):
+            return False
+        try:
+            os.listdir(path)
+        except OSError:
+            return False
+        self.cwd = os.path.realpath(path)
+        self.cur = 0
+        self.top = 0
+        self.marked = set()
+        self.reload(keep)
+        return True
+
+    def up(self):
+        if self.cwd == self.root:
+            return
+        old = os.path.basename(self.cwd)
+        self.chdir(os.path.dirname(self.cwd), keep=old)
+
+    def selection(self):
+        """names of the marked entries, or of the entry under the cursor"""
+        if self.marked:
+            return [e.name for e in self.ents if e.name in self.marked]
+        e = self.current()
+        if e is None or e.name == "..":
+            return []
+        return [e.name]
+
+    def shown_path(self):
+        rel = os.path.relpath(self.cwd, self.root)
+        return self.label + ":" + ("/" if rel == "." else "/" + rel)
+
+
+# ----------------------------------------------------------------------------
+class Stop(Exception):
+    pass
+
+
+class Progress:
+    """progress window drawn over the file manager; Esc / Interrompi stops after the current file"""
+
+    def __init__(self, fm, title):
+        self.fm = fm
+        self.title = title
+        self.text = ""
+        self.pct = 0
+        self.stop = False
+        self.last = 0
+        self.btn = Buttons([("Interrompi", 1)])
+
+    def update(self, pct, text, force=False):
+        self.pct = max(0, min(100, int(pct)))
+        self.text = text
+        now = time.time()
+        if not force and now - self.last < 0.15:
+            self.poll()
+            return
+        self.last = now
+        ui = self.fm.ui
+        ui.resized()
+        ui.clear_buf()
+        w = min(76, ui.cols - 4)
+        h = 9
+        x = (ui.cols - w) // 2
+        y = (ui.rows - h) // 2
+        ui.window(x, y, w, h, self.title)
+        for i, l in enumerate(wrap(self.text, w - 4)[:3]):
+            ui.put(x + 2, y + 1 + i, l, msui.A_WIN, w - 4)
+        bw = w - 8
+        fill = bw * self.pct // 100
+        bar = ("%d%%" % self.pct).center(bw)
+        for i, ch in enumerate(bar):
+            ui.put(x + 4 + i, y + 5, ch, msui.A_BAR if i < fill else msui.A_WIN)
+        self.btn.draw(ui, x + 1, y + h - 2, w - 2)
+        ui.flush()
+        self.poll()
+
+    def poll(self):
+        for ev in self.fm.ui.events(0):
+            if ev[0] == "key" and ev[1] in ("esc", "enter"):
+                self.stop = True
+            elif ev[0] == "mouse" and ev[1] in ("down", "dbl") and ev[2] == 1 and self.btn.hit(ev[3], ev[4]) >= 0:
+                self.stop = True
+        if self.stop:
+            raise Stop()
+
+
+class FileManager:
+    KEYS = [("1", "Aiuto"), ("2", "Disco"), ("3", "Vedi"), ("4", "Modif."), ("5", "Copia"),
+            ("6", "Sposta"), ("7", "Crea"), ("8", "Elimina"), ("9", "Menu"), ("10", "Esci")]
+
+    def __init__(self, ui):
+        self.ui = ui
+        os.chdir("/")                    # never keep a USB device busy
+        devs = devices()
+        sd = devs[0]
+        right = devs[1] if len(devs) > 1 else devs[0]
+        self.left = Panel(sd[1], sd[0])
+        self.right = Panel(right[1], right[0])
+        self.active = 0 if len(devs) > 1 else 0
+        self.clip = None                 # ("copy"|"cut", [abs paths])
+        self.msg = "" if len(devs) > 1 else "Nessuna chiavetta USB: a destra c'e' la SD. F2 = scegli disco."
+        self.keyrects = []
+        self.prects = []
+
+    # ---- helpers
+    def panels(self):
+        return (self.left, self.right)
+
+    def act(self):
+        return self.panels()[self.active]
+
+    def other(self):
+        return self.panels()[1 - self.active]
+
+    def modal(self, w):
+        self.ui.bg = self.draw
+        try:
+            w.run()
+            return 0, ""
+        except Quit as q:
+            return q.code, q.out
+        finally:
+            self.ui.bg = None
+
+    def ask(self, title, text, defaultno=True, yes="OK", no="Annulla"):
+        o = {"title": title, "yes-label": yes, "no-label": no}
+        if defaultno:
+            o["defaultno"] = True
+        return self.modal(MsgBox(self.ui, o, text, 22, 74, "yesno"))[0] == 0
+
+    def info(self, title, text):
+        self.modal(MsgBox(self.ui, {"title": title}, text, 22, 74, "msgbox"))
+
+    def menu(self, title, text, items, default=None):
+        o = {"title": title}
+        if default is not None:
+            o["default-item"] = default
+        rc, out = self.modal(ListBox(self.ui, o, text, 22, 70, 14, [[t, l, False] for t, l in items], False))
+        return out if rc == 0 else None
+
+    def input(self, title, text, label, value, maxlen=255):
+        f = [{"label": label, "ly": 1, "lx": 1, "val": value, "iy": 1, "ix": len(label) + 2,
+              "flen": 62 - len(label), "ilen": maxlen, "type": 0}]
+        rc, out = self.modal(Form(self.ui, {"title": title}, text, 12, 72, 1, f))
+        if rc != 0:
+            return None
+        return out[:-1] if out.endswith("\n") else out
+
+    # ---- drawing
+    def draw(self):
+        ui = self.ui
+        cols, rows = ui.cols, ui.rows
+        ui.fill(0, 0, cols, rows, A_PANEL)
+        ui.fill(0, 0, cols, 1, A_TOP)
+        ui.put(1, 0, "Gestione risorse", A_TOP_HI)
+        ui.put(19, 0, "tasto destro = menu   doppio clic = apri   Tab = pannello", A_TOP, cols - 20)
+        pw = cols // 2
+        ph = rows - 4
+        self.prects = []
+        for i, p in enumerate(self.panels()):
+            self.draw_panel(p, i * pw, 1, pw if i == 0 else cols - pw, ph, i == self.active)
+        # status line
+        p = self.act()
+        sel = [e for e in p.ents if e.name in p.marked]
+        if sel:
+            st = "Selezionati: %d (%s)" % (len(sel), human(sum(e.size for e in sel)))
+        else:
+            e = p.current()
+            st = "" if e is None else ("%s  %s" % (e.name, "<CARTELLA>" if e.isdir else human(e.size)))
+        fr = free_space(p.cwd)
+        st += "   Libero: %s" % (human(fr) if fr >= 0 else "?")
+        if self.clip:
+            st += "   Appunti: %d da %s" % (len(self.clip[1]), "copiare" if self.clip[0] == "copy" else "spostare")
+        ui.fill(0, rows - 3, cols, 1, A_STATUS)
+        ui.put(1, rows - 3, st, A_STATUS, cols - 2)
+        ui.fill(0, rows - 2, cols, 1, A_PANEL)
+        if self.msg:
+            ui.put(1, rows - 2, self.msg, (3, 4, True), cols - 2)
+        # function keys (clickable)
+        self.keyrects = msui.draw_keybar(ui, self.KEYS, rows - 1, A_KEYS)
+
+    def draw_panel(self, p, x, y, w, h, active):
+        ui = self.ui
+        ui.fill(x, y, w, h, A_PANEL)
+        ui.box(x, y, w, h, (7, 4, True), (7, 4, True))
+        t = " " + p.shown_path() + " "
+        if len(t) > w - 4:
+            t = " ..." + t[-(w - 8):]
+        ui.put(x + 2, y, t, A_PANEL_SEL if active else A_PANEL_HDR, w - 4)
+        inner = w - 2
+        sizew, datew = 7, 8
+        namew = inner - sizew - datew - 3
+        ui.put(x + 1, y + 1, " Nome".ljust(namew + 1) + "Dimens.".rjust(sizew) + "  Data".ljust(datew + 2), A_PANEL_HDR, inner)
+        lh = h - 3
+        p.lh = lh
+        if p.cur < p.top:
+            p.top = p.cur
+        if p.cur >= p.top + lh:
+            p.top = p.cur - lh + 1
+        rows = []
+        for i in range(lh):
+            n = p.top + i
+            yy = y + 2 + i
+            if n >= len(p.ents):
+                break
+            e = p.ents[n]
+            cur = (n == p.cur)
+            if cur:
+                a = A_PANEL_SEL if active else A_PANEL_SEL_OFF
+            else:
+                a = A_PANEL_DIR if e.isdir else A_PANEL
+            mark = e.name in p.marked
+            ui.fill(x + 1, yy, inner, 1, a)
+            ui.put(x + 1, yy, "*" if mark else " ", (1, a[1], True) if cur else A_MARK)
+            name = ("/" + e.name) if e.isdir and e.name != ".." else e.name
+            if e.islink:
+                name = "@" + name
+            if len(name) > namew:
+                name = name[:namew - 1] + "~"
+            ui.put(x + 2, yy, name, (3, a[1], True) if mark and not cur else a, namew)
+            if e.name == "..":
+                sz = "<SU>"
+            elif e.isdir:
+                sz = "<DIR>"
+            else:
+                sz = human(e.size)
+            ui.put(x + 2 + namew, yy, sz.rjust(sizew), a)
+            if e.mtime:
+                ui.put(x + 3 + namew + sizew, yy, time.strftime("%d/%m/%y", time.localtime(e.mtime)), a)
+            rows.append((yy, n))
+        if p.err:
+            ui.put(x + 2, y + 2, "Errore: " + p.err, (1, 7, True), inner - 2)
+        if p.top > 0:
+            ui.put(x + w - 5, y + 1, "(-)", (2, 4, True))
+        if p.top + lh < len(p.ents):
+            ui.put(x + w - 5, y + h - 1, "(+)", (2, 4, True))
+        self.prects.append((x, y, w, h, rows))
+
+    # ---- main loop
+    def run(self):
+        ui = self.ui
+        while True:
+            ui.resized()
+            ui.clear_buf()
+            self.draw()
+            ui.flush()
+            for ev in ui.events(1.0):
+                if self.handle(ev) == "quit":
+                    return
+            # devices plugged / unplugged: follow them
+            self.check_devices()
+
+    def check_devices(self):
+        roots = [d[1] for d in devices()]
+        for p in self.panels():
+            if os.path.realpath(p.root) not in [os.path.realpath(r) for r in roots]:
+                sd = devices()[0]
+                p.set_root(sd[1], sd[0])
+                self.msg = "Il disco del pannello e' stato scollegato: torno alla SD."
+            elif not os.path.isdir(p.cwd):
+                p.chdir(p.root)
+
+    def handle(self, ev):
+        p = self.act()
+        if ev[0] == "key":
+            self.msg = ""
+            k = ev[1]
+            n = len(p.ents)
+            if k in ("f10", "esc"):
+                return "quit"
+            elif k == "tab":
+                self.active = 1 - self.active
+            elif k == "up":
+                p.cur = max(0, p.cur - 1)
+            elif k == "down":
+                p.cur = min(n - 1, p.cur + 1)
+            elif k == "pgup":
+                p.cur = max(0, p.cur - max(1, p.lh - 1))
+            elif k == "pgdn":
+                p.cur = min(n - 1, p.cur + max(1, p.lh - 1))
+            elif k == "home":
+                p.cur = 0
+            elif k == "end":
+                p.cur = n - 1
+            elif k == "left" and self.active == 1:
+                self.active = 0
+            elif k == "right" and self.active == 0:
+                self.active = 1
+            elif k == "enter":
+                self.open_entry(p)
+            elif k == "bs":
+                p.up()
+            elif k in (" ", "ins"):
+                self.toggle_mark(p)
+                p.cur = min(n - 1, p.cur + 1)
+            elif k == "+":
+                p.marked = set(e.name for e in p.ents if e.name != "..")
+            elif k == "-":
+                p.marked = set()
+            elif k == "*":
+                p.marked = set(e.name for e in p.ents if e.name != ".." and e.name not in p.marked)
+            elif k in ("f1", "?"):
+                self.help()
+            elif k == "f2":
+                self.choose_device()
+            elif k == "f3":
+                self.view()
+            elif k == "f4":
+                self.edit()
+            elif k == "f5":
+                self.transfer("copy", [os.path.join(p.cwd, s) for s in p.selection()], self.other().cwd)
+            elif k == "f6":
+                self.transfer("cut", [os.path.join(p.cwd, s) for s in p.selection()], self.other().cwd)
+            elif k == "f7":
+                self.mkdir()
+            elif k in ("f8", "del"):
+                self.delete()
+            elif k == "f9":
+                self.context_menu()
+            elif k == "ctrl-r":
+                for q in self.panels():
+                    q.reload(q.current().name if q.current() else None)
+            elif len(k) == 1 and k.isprintable():
+                kk = k.lower()     # jump to the next name starting with that letter
+                order = list(range(p.cur + 1, n)) + list(range(0, p.cur + 1))
+                for i in order:
+                    if p.ents[i].name.lower().startswith(kk):
+                        p.cur = i
+                        break
+            return None
+        if ev[0] == "mouse":
+            kind, b, mx, my = ev[1], ev[2], ev[3], ev[4]
+            if kind == "wheel":
+                for i, (x, y, w, h, rows) in enumerate(self.prects):
+                    if x <= mx < x + w:
+                        q = self.panels()[i]
+                        q.cur = max(0, min(len(q.ents) - 1, q.cur - b * 3))
+                return None
+            if kind not in ("down", "dbl"):
+                return None
+            self.msg = ""
+            if my == self.ui.rows - 1 and b == 1:
+                for x, kw, key in self.keyrects:
+                    if x <= mx < x + kw:
+                        return self.handle(("key", key))
+                return None
+            for i, (x, y, w, h, rows) in enumerate(self.prects):
+                if not (x <= mx < x + w and y <= my < y + h):
+                    continue
+                self.active = i
+                q = self.panels()[i]
+                for yy, n in rows:
+                    if yy == my:
+                        if b == 1 and mx == x + 1 and q.ents[n].name != "..":
+                            q.cur = n
+                            self.toggle_mark(q)          # click on the mark column
+                            return None
+                        q.cur = n
+                        if b == 1 and kind == "dbl":
+                            self.open_entry(q)
+                        elif b == 3:
+                            self.context_menu()
+                        return None
+                if b == 3:
+                    self.context_menu()
+                elif my == y and b == 1:
+                    self.choose_device()
+                return None
+        return None
+
+    def toggle_mark(self, p):
+        e = p.current()
+        if e is None or e.name == "..":
+            return
+        if e.name in p.marked:
+            p.marked.discard(e.name)
+        else:
+            p.marked.add(e.name)
+
+    def open_entry(self, p):
+        e = p.current()
+        if e is None:
+            return
+        if e.name == "..":
+            p.up()
+        elif e.isdir and not e.islink:
+            if not p.chdir(os.path.join(p.cwd, e.name)):
+                self.msg = "Impossibile aprire la cartella."
+        else:
+            path = os.path.join(p.cwd, e.name)
+            if e.islink:
+                self.info("Collegamento", "%s e' un collegamento simbolico: non viene aperto." % e.name)
+            elif is_text_file(path):
+                self.edit()
+            else:
+                self.info("File", "%s\n\nDimensione: %s\nNon e' un file di testo (ROM, core, immagine...):\nnon si apre nell'editor per non rovinarlo." % (e.name, human(e.size)))
+
+    def help(self):
+        self.info("Gestione risorse: aiuto", (
+            "MOUSE: clic = scegli, doppio clic = apri, tasto destro = menu\n"
+            "(Copia, Taglia, Incolla, Elimina, Rinomina...), clic sulla colonna\n"
+            "a sinistra del nome = seleziona, rotella = scorri (premerla non fa nulla),\n"
+            "clic sul titolo del pannello = cambia disco.\n\n"
+            "TASTIERA: frecce, Invio = apri, Backspace = cartella sopra,\n"
+            "Tab = altro pannello, Spazio/Ins = seleziona, + tutto, - niente,\n"
+            "* inverti, lettera = vai al nome.\n"
+            "F2 disco  F3 vedi  F4 modifica testo  F5 copia nell'altro pannello\n"
+            "F6 sposta nell'altro pannello  F7 nuova cartella  F8 elimina\n"
+            "F9 menu  F10/Esc esci.\n\n"
+            "Ogni copia, spostamento, cancellazione e formattazione chiede OK.\n"
+            "Le copie vengono rilette e confrontate con l'originale; spostando\n"
+            "su un altro disco l'originale si cancella solo a copia verificata."))
+
+    # ---- device choice
+    def choose_device(self):
+        p = self.act()
+        items = []
+        devs = devices()
+        for i, (label, root, src, fs) in enumerate(devs):
+            fr = free_space(root)
+            items.append((str(i + 1), "%-10s %-14s %-6s libero %s" % (label, root, fs or "?", human(fr) if fr >= 0 else "?")))
+        items.append(("F", "Formatta una chiavetta / disco USB..."))
+        c = self.menu("Scegli il disco", "Disco da mostrare nel pannello %s:" % ("sinistro" if self.active == 0 else "destro"), items)
+        if c is None:
+            return
+        if c == "F":
+            self.format_menu()
+            return
+        d = devs[int(c) - 1]
+        p.set_root(d[1], d[0])
+
+    # ---- context menu
+    def context_menu(self):
+        p = self.act()
+        e = p.current()
+        sel = p.selection()
+        items = []
+        if sel:
+            items += [("c", "Copia (%d)" % len(sel)), ("x", "Taglia (%d)" % len(sel))]
+        if self.clip:
+            items.append(("v", "Incolla qui (%d da %s)" % (len(self.clip[1]), "copiare" if self.clip[0] == "copy" else "spostare")))
+        if sel:
+            items.append(("5", "Copia nell'altro pannello (F5)"))
+            items.append(("6", "Sposta nell'altro pannello (F6)"))
+            items.append(("d", "Elimina (%d)" % len(sel)))
+        if e is not None and e.name != "..":
+            items.append(("r", "Rinomina"))
+            if not e.isdir:
+                items.append(("e", "Modifica come testo (F4)"))
+                items.append(("w", "Vedi (F3)"))
+        items += [("n", "Nuova cartella (F7)"), ("t", "Nuovo file di testo"),
+                  ("a", "Seleziona tutto"), ("u", "Deseleziona tutto")]
+        if self.clip:
+            items.append(("z", "Svuota appunti"))
+        items.append(("k", "Cambia disco (F2) / Formatta USB"))
+        c = self.menu("Menu", p.shown_path(), items)
+        if c is None:
+            return
+        paths = [os.path.join(p.cwd, s) for s in sel]
+        if c == "c":
+            self.clip = ("copy", paths)
+            self.msg = "Copiati negli appunti: %d. Vai nella cartella di destinazione e scegli Incolla." % len(paths)
+        elif c == "x":
+            self.clip = ("cut", paths)
+            self.msg = "Tagliati negli appunti: %d. Vai nella cartella di destinazione e scegli Incolla." % len(paths)
+        elif c == "v":
+            mode, src = self.clip
+            if self.transfer(mode, src, p.cwd) and mode == "cut":
+                self.clip = None
+        elif c == "5":
+            self.transfer("copy", paths, self.other().cwd)
+        elif c == "6":
+            self.transfer("cut", paths, self.other().cwd)
+        elif c == "d":
+            self.delete()
+        elif c == "r":
+            self.rename()
+        elif c == "e":
+            self.edit()
+        elif c == "w":
+            self.view()
+        elif c == "n":
+            self.mkdir()
+        elif c == "t":
+            self.new_text()
+        elif c == "a":
+            p.marked = set(x.name for x in p.ents if x.name != "..")
+        elif c == "u":
+            p.marked = set()
+        elif c == "z":
+            self.clip = None
+        elif c == "k":
+            self.choose_device()
+
+    # ---- simple operations
+    def valid_name(self, name):
+        if not name or name in (".", "..") or "/" in name or "\0" in name:
+            return False
+        return len(name.encode("utf-8")) <= 255
+
+    def mkdir(self):
+        p = self.act()
+        name = self.input("Nuova cartella", "Cartella dentro %s" % p.shown_path(), "Nome:", "")
+        if name is None:
+            return
+        name = name.strip()
+        if not self.valid_name(name):
+            self.info("Nuova cartella", "Nome non valido.")
+            return
+        try:
+            os.mkdir(os.path.join(p.cwd, name))
+            os.sync()
+            p.reload(name)
+        except OSError as e:
+            self.info("Nuova cartella", "Impossibile creare %s:\n%s" % (name, errtext(e)))
+
+    def new_text(self):
+        p = self.act()
+        name = self.input("Nuovo file di testo", "File dentro %s (qualsiasi estensione, anche nessuna)" % p.shown_path(), "Nome:", "nuovo.txt")
+        if name is None:
+            return
+        name = name.strip()
+        if not self.valid_name(name):
+            self.info("Nuovo file", "Nome non valido.")
+            return
+        path = os.path.join(p.cwd, name)
+        if os.path.lexists(path):
+            self.info("Nuovo file", "%s esiste gia'." % name)
+            return
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            os.close(fd)
+            os.sync()
+        except OSError as e:
+            self.info("Nuovo file", "Impossibile creare %s:\n%s" % (name, errtext(e)))
+            return
+        p.reload(name)
+        self.edit()
+
+    def rename(self):
+        p = self.act()
+        e = p.current()
+        if e is None or e.name == "..":
+            return
+        new = self.input("Rinomina", "Nuovo nome per %s" % e.name, "Nome:", e.name)
+        if new is None or new == e.name:
+            return
+        new = new.strip()
+        if not self.valid_name(new):
+            self.info("Rinomina", "Nome non valido.")
+            return
+        dst = os.path.join(p.cwd, new)
+        if os.path.lexists(dst) and new.lower() != e.name.lower():
+            self.info("Rinomina", "%s esiste gia': scegli un altro nome." % new)
+            return
+        if not self.system_ok([os.path.join(p.cwd, e.name)], "rinominare"):
+            return
+        try:
+            os.rename(os.path.join(p.cwd, e.name), dst)
+            os.sync()
+            p.reload(new)
+        except OSError as ex:
+            self.info("Rinomina", "Impossibile rinominare:\n%s" % errtext(ex))
+
+    def view(self):
+        p = self.act()
+        e = p.current()
+        if e is None or e.isdir:
+            return
+        path = os.path.join(p.cwd, e.name)
+        if not is_text_file(path):
+            self.info("Vedi", "%s non e' un file di testo." % e.name)
+            return
+        self.modal(TextBox(self.ui, {"title": e.name}, path, self.ui.rows - 2, self.ui.cols - 4))
+
+    def edit(self):
+        p = self.act()
+        e = p.current()
+        if e is None or e.isdir or e.name == "..":
+            return
+        path = os.path.join(p.cwd, e.name)
+        if e.islink:
+            self.info("Modifica", "%s e' un collegamento: non viene modificato." % e.name)
+            return
+        if not is_text_file(path):
+            self.info("Modifica", "%s non e' un file di testo (ROM, core, immagine...):\nnon si apre nell'editor per non rovinarlo." % e.name)
+            return
+        if e.size > 2 * 1024 * 1024:
+            self.info("Modifica", "%s e' troppo grande per l'editor (massimo 2 MB)." % e.name)
+            return
+        import msed
+        self.ui.bg = None
+        msed.Editor(self.ui, path).run()
+        p.reload(e.name)
+
+    # ---- system files on the SD
+    def system_ok(self, paths, what):
+        base = os.path.realpath(env_path("MS_BASE", "/media/fat"))
+        sysf = [x for x in paths if os.path.dirname(os.path.realpath(x)) == base and os.path.basename(x).lower() in SYSTEM_NAMES]
+        if not sysf:
+            return True
+        return self.ask("ATTENZIONE: file di sistema",
+                        "Stai per %s file di sistema della MiSTer:\n%s\n\nSenza questi file la MiSTer puo' non avviarsi o perdere le impostazioni.\nSei proprio sicuro?" % (what, "\n".join(os.path.basename(x) for x in sysf)))
+
+    # ---- plan of a copy / move
+    def scan(self, paths):
+        """-> (files [(src, rel, size)], dirs [(src, rel)], links [src], total bytes)"""
+        files, dirs, links = [], [], []
+        total = 0
+        for src in paths:
+            base = os.path.dirname(src.rstrip("/"))
+            try:
+                st = os.lstat(src)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                links.append(src)
+            elif stat.S_ISDIR(st.st_mode):
+                dirs.append((src, os.path.relpath(src, base)))
+                for dp, dn, fn in os.walk(src):
+                    keep = []
+                    for d in sorted(dn):
+                        full = os.path.join(dp, d)
+                        if os.path.islink(full):
+                            links.append(full)
+                        else:
+                            keep.append(d)
+                            dirs.append((full, os.path.relpath(full, base)))
+                    dn[:] = keep
+                    for f in sorted(fn):
+                        full = os.path.join(dp, f)
+                        try:
+                            fst = os.lstat(full)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(fst.st_mode):
+                            links.append(full)
+                        elif stat.S_ISREG(fst.st_mode) and not f.startswith(TMP_PREFIX):
+                            files.append((full, os.path.relpath(full, base), fst.st_size))
+                            total += fst.st_size
+            elif stat.S_ISREG(st.st_mode):
+                files.append((src, os.path.basename(src), st.st_size))
+                total += st.st_size
+        return files, dirs, links, total
+
+    def transfer(self, mode, paths, dest):
+        """copy / move paths into dest, with every check. True when done (even partially)."""
+        verb = "Copia" if mode == "copy" else "Sposta"
+        paths = [x for x in paths if os.path.lexists(x)]
+        if not paths:
+            self.info(verb, "Niente da %s: seleziona prima uno o piu' file." % ("copiare" if mode == "copy" else "spostare"))
+            return False
+        dest = os.path.realpath(dest)
+        for src in paths:
+            rs = os.path.realpath(src)
+            if os.path.isdir(rs) and (dest == rs or dest.startswith(rs + "/")):
+                self.info(verb, "Non puoi mettere la cartella %s dentro se stessa." % os.path.basename(src))
+                return False
+        same_dir = all(os.path.realpath(os.path.dirname(x.rstrip("/"))) == dest for x in paths)
+        if same_dir and mode == "cut":
+            self.info(verb, "Origine e destinazione sono la stessa cartella: niente da spostare.")
+            return False
+        if mode == "cut" and not self.system_ok(paths, "spostare"):
+            return False
+        files, dirs, links, total = self.scan(paths)
+        fr = free_space(dest)
+        try:
+            same_fs = all(os.stat(x).st_dev == os.stat(dest).st_dev for x in paths)
+        except OSError:
+            same_fs = False
+        need = 0 if (mode == "cut" and same_fs) else total
+        dfs = fs_type(dest)
+        big = [f for f in files if f[2] > FAT_MAX] if dfs in ("vfat", "msdos", "fat") else []
+        txt = "%s:\n  %d file, %d cartelle, %s\nda:  %s\na:   %s\n\nSpazio libero sulla destinazione: %s" % (
+            "Copia" if mode == "copy" else "Spostamento", len(files), len(dirs), human(total),
+            os.path.dirname(paths[0].rstrip("/")), dest, human(fr) if fr >= 0 else "?")
+        if mode == "cut" and not same_fs:
+            txt += "\nGli originali vengono cancellati solo dopo la copia verificata."
+        if same_dir:
+            txt += "\nStessa cartella: le copie avranno il nome \"... - copia\"."
+        if links:
+            txt += "\n%d collegamenti simbolici vengono saltati (FAT/exFAT non li supporta)." % len(links)
+        if big:
+            txt += "\nATTENZIONE: %d file piu' grandi di 4 GB non possono andare su FAT32: verranno saltati." % len(big)
+        if fr >= 0 and need > fr:
+            self.info(verb, txt + "\n\nSPAZIO INSUFFICIENTE: servono %s, liberi %s.\nOperazione annullata." % (human(need), human(fr)))
+            return False
+        if not self.ask(verb + ": conferma", txt + "\n\nProcedo?", defaultno=False):
+            return False
+        return self.do_transfer(mode, paths, dest, files, dirs, total, same_dir, same_fs, big)
+
+    def unique_copy_name(self, dest, name):
+        stem, ext = os.path.splitext(name)
+        if name.startswith(".") and not ext:
+            stem, ext = name, ""
+        i = 1
+        while True:
+            cand = "%s - copia%s%s" % (stem, "" if i == 1 else " %d" % i, ext)
+            if not os.path.lexists(os.path.join(dest, cand)):
+                return cand
+            i += 1
+
+    def conflict(self, path, state):
+        if state.get("all") is not None:
+            return state["all"]
+        o = {"title": "File gia' presente"}
+        try:
+            st = os.stat(path)
+            det = "%s, %s" % (human(st.st_size), time.strftime("%d/%m/%Y %H:%M", time.localtime(st.st_mtime)))
+        except OSError:
+            det = ""
+        w = MsgBox(self.ui, o, "Esiste gia':\n%s\n(%s)\n\nCosa faccio?" % (path, det), 14, 76, "msgbox")
+        w.btn = Buttons([("Sostituisci", 10), ("Sost. tutti", 11), ("Salta", 12), ("Salta tutti", 13), ("Annulla", 255)])
+        w.btn.sel = 2
+        rc, _ = self.modal(w)
+        if rc == 11:
+            state["all"] = "replace"
+            return "replace"
+        if rc == 13:
+            state["all"] = "skip"
+            return "skip"
+        return {10: "replace", 12: "skip"}.get(rc, "stop")
+
+    def copy_file(self, src, dst, size, prog, done_before, total, label):
+        """copy to a temporary name, fsync, re-read and compare MD5, then rename"""
+        d = os.path.dirname(dst)
+        tmp = os.path.join(d, TMP_PREFIX + os.path.basename(dst))
+        h1 = hashlib.md5()
+        done = 0
+        try:
+            with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                while True:
+                    b = fi.read(CHUNK)
+                    if not b:
+                        break
+                    fo.write(b)
+                    h1.update(b)
+                    done += len(b)
+                    prog.update((done_before + done) * 100 // max(1, total), "%s\n%s (%s di %s)" % (label, os.path.basename(src), human(done), human(size)))
+                fo.flush()
+                os.fsync(fo.fileno())
+            try:
+                fdc = os.open(tmp, os.O_RDONLY)
+                os.posix_fadvise(fdc, 0, 0, os.POSIX_FADV_DONTNEED)
+                os.close(fdc)
+            except (OSError, AttributeError):
+                pass
+            h2 = hashlib.md5()
+            n = 0
+            with open(tmp, "rb") as fr:
+                while True:
+                    b = fr.read(CHUNK)
+                    if not b:
+                        break
+                    h2.update(b)
+                    n += len(b)
+                    prog.poll()
+            if n != done or h1.digest() != h2.digest():
+                raise OSError(errno.EIO, "la copia riletta non e' uguale all'originale")
+            st = os.stat(src)
+            try:
+                os.utime(tmp, (st.st_atime, st.st_mtime))
+            except OSError:
+                pass
+            os.replace(tmp, dst)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return done
+
+    def do_transfer(self, mode, paths, dest, files, dirs, total, same_dir, same_fs, big):
+        verb = "Copia" if mode == "copy" else "Spostamento"
+        prog = Progress(self, verb + " in corso")
+        ok = skipped = failed = 0
+        errs = []
+        state = {}
+        done = 0
+        moved_src = []
+        rename_map = {}
+        stopped = False
+        bigset = set(f[0] for f in big)
+        try:
+            prog.update(0, "Preparazione...", force=True)
+            # top level names (copies in the same folder get a new name)
+            for src in paths:
+                name = os.path.basename(src.rstrip("/"))
+                rename_map[name] = self.unique_copy_name(dest, name) if same_dir else name
+
+            def target(rel):
+                parts = rel.split(os.sep)
+                parts[0] = rename_map.get(parts[0], parts[0])
+                return os.path.join(dest, *parts)
+
+            if mode == "cut" and same_fs:
+                # same disk: a rename moves everything at once, nothing is copied
+                for i, src in enumerate(paths):
+                    name = os.path.basename(src.rstrip("/"))
+                    dst = os.path.join(dest, name)
+                    prog.update(i * 100 // max(1, len(paths)), "Sposto %s" % name)
+                    if os.path.lexists(dst):
+                        what = self.conflict(dst, state)
+                        if what == "stop":
+                            stopped = True
+                            break
+                        if what == "skip" or os.path.isdir(dst) or os.path.isdir(src):
+                            if what != "skip":
+                                errs.append("%s: esiste gia' una cartella con questo nome, saltato" % name)
+                            skipped += 1
+                            continue
+                    try:
+                        os.replace(src, dst)
+                        ok += 1
+                    except OSError as e:
+                        failed += 1
+                        errs.append("%s: %s" % (name, errtext(e)))
+                os.sync()
+            else:
+                for src, rel in dirs:
+                    t = target(rel)
+                    if not os.path.isdir(t):
+                        try:
+                            os.makedirs(t, exist_ok=True)
+                        except OSError as e:
+                            errs.append("%s: %s" % (rel, errtext(e)))
+                for src, rel, size in files:
+                    t = target(rel)
+                    if src in bigset:
+                        skipped += 1
+                        errs.append("%s: piu' grande di 4 GB, non entra su FAT32" % rel)
+                        done += size
+                        continue
+                    if os.path.lexists(t):
+                        if os.path.realpath(t) == os.path.realpath(src):
+                            skipped += 1
+                            done += size
+                            continue
+                        what = self.conflict(t, state)
+                        if what == "stop":
+                            stopped = True
+                            break
+                        if what == "skip" or os.path.isdir(t):
+                            skipped += 1
+                            done += size
+                            continue
+                    if not os.path.isdir(os.path.dirname(t)):
+                        failed += 1
+                        errs.append("%s: cartella di destinazione mancante" % rel)
+                        done += size
+                        continue
+                    try:
+                        self.copy_file(src, t, size, prog, done, total, verb)
+                        ok += 1
+                        if mode == "cut":
+                            moved_src.append(src)
+                    except Stop:
+                        raise
+                    except OSError as e:
+                        failed += 1
+                        errs.append("%s: %s" % (rel, errtext(e)))
+                    done += size
+                os.sync()
+                if mode == "cut" and not stopped:
+                    # originals removed only now, after every copy was verified
+                    for i, src in enumerate(moved_src):
+                        prog.update(i * 100 // max(1, len(moved_src)), "Cancello gli originali verificati...")
+                        try:
+                            os.unlink(src)
+                        except OSError as e:
+                            errs.append("%s: copiato ma non cancellato: %s" % (src, errtext(e)))
+                    for src, rel in sorted(dirs, key=lambda x: -len(x[0])):
+                        try:
+                            os.rmdir(src)
+                        except OSError:
+                            pass
+                    os.sync()
+        except Stop:
+            stopped = True
+            os.sync()
+            if mode == "cut" and moved_src:
+                # copies already verified: their originals are removed, the rest stays where it was
+                for src in moved_src:
+                    try:
+                        os.unlink(src)
+                    except OSError:
+                        pass
+                os.sync()
+        for q in self.panels():
+            q.reload(q.current().name if q.current() else None)
+        res = "%s %s.\n\nRiusciti: %d   Saltati: %d   Errori: %d" % (
+            verb, "INTERROTTO" if stopped else "finito", ok, skipped, failed)
+        if errs:
+            res += "\n\n" + "\n".join(errs[:30])
+            if len(errs) > 30:
+                res += "\n... altri %d" % (len(errs) - 30)
+        self.info(verb, res)
+        return ok > 0
+
+    def delete(self):
+        p = self.act()
+        sel = p.selection()
+        if not sel:
+            return
+        paths = [os.path.join(p.cwd, s) for s in sel]
+        files, dirs, links, total = self.scan(paths)
+        lst = "\n".join(sel[:8]) + ("\n... e altri %d" % (len(sel) - 8) if len(sel) > 8 else "")
+        txt = "Elimino DEFINITIVAMENTE (non c'e' un cestino):\n%s\n\nIn tutto: %d file, %d cartelle, %s\nda: %s" % (
+            lst, len(files) + len(links), len(dirs), human(total), p.shown_path())
+        if not self.ask("Elimina: conferma", txt + "\n\nConfermi?", defaultno=True, yes="Elimina", no="Annulla"):
+            return
+        if not self.system_ok(paths, "eliminare"):
+            return
+        prog = Progress(self, "Eliminazione in corso")
+        n = ok = 0
+        errs = []
+        allp = [f[0] for f in files] + links
+        stopped = False
+        try:
+            for f in allp:
+                n += 1
+                prog.update(n * 100 // max(1, len(allp)), "Elimino %s" % os.path.basename(f))
+                try:
+                    os.unlink(f)
+                    ok += 1
+                except OSError as e:
+                    errs.append("%s: %s" % (f, errtext(e)))
+            for d, rel in sorted(dirs, key=lambda x: -len(x[0])):
+                try:
+                    os.rmdir(d)
+                except OSError as e:
+                    if os.path.isdir(d):
+                        errs.append("%s: %s" % (rel, errtext(e)))
+        except Stop:
+            stopped = True
+        os.sync()
+        p.marked = set()
+        p.reload()
+        res = "Eliminazione %s.\nEliminati %d file." % ("INTERROTTA" if stopped else "finita", ok)
+        if errs:
+            res += "\n\nErrori:\n" + "\n".join(errs[:30])
+        self.info("Elimina", res)
+
+    # ---- format
+    def format_menu(self):
+        import msfmt
+        msfmt.format_ui(self)
+        for q in self.panels():
+            if not os.path.isdir(q.root):
+                sd = devices()[0]
+                q.set_root(sd[1], sd[0])
+            else:
+                q.reload()
+
+
+def main(argv):
+    ui = msui.UI()
+    try:
+        FileManager(ui).run()
+    except Quit:
+        pass
+    finally:
+        ui.close(clear=True)
+    return 0
+PYFMEOF
+read -r -d '' MS_PY_ED <<'PYEDEOF'
+# msed: DOS style text editor for any text file (with or without extension).
+# Never corrupts a file: every line keeps its own line ending (CR LF, LF or CR),
+# the encoding (UTF-8 with or without BOM, or Latin-1) is kept, an unchanged
+# line is written back byte for byte. Saving writes a temporary file, syncs it,
+# reads it back and compares it, keeps the original as <name>.bak (first save)
+# and only then replaces the file.
+import os
+
+import msui
+from msui import Quit, MsgBox, Form, Buttons
+
+A_ED = (7, 4, False)
+A_ED_TOP = (0, 7, False)
+A_ED_TOPHI = (4, 7, True)
+A_ED_STATUS = (0, 6, False)
+A_ED_KEYS = (0, 6, False)
+A_ED_CUR = (0, 7, False)     # text caret: black on white (the mouse cursor is orange)
+A_ED_CTRL = (3, 4, True)
+A_ED_FOUND = (0, 2, False)
+TMP_PREFIX = ".msfm_tmp_"
+TAB = 8
+
+
+class Editor:
+    KEYS = [("1", "Aiuto"), ("2", "Salva"), ("3", "Cerca"), ("4", "Succ."), ("5", "VaiRiga"),
+            ("8", "CancRiga"), ("10", "Esci")]
+
+    def __init__(self, ui, path):
+        self.ui = ui
+        self.path = path
+        self.load()
+        self.cy = self.cx = 0
+        self.top = self.left = 0
+        self.modified = False
+        self.overwrite = False
+        self.backup_done = False
+        self.msg = ""
+        self.find = ""
+        self.found = None
+        self.keyrects = []
+
+    # ---- file
+    def load(self):
+        with open(self.path, "rb") as f:
+            data = f.read()
+        self.orig = data
+        self.bom = data.startswith(b"\xef\xbb\xbf")
+        if self.bom:
+            data = data[3:]
+        try:
+            txt = data.decode("utf-8")
+            self.enc = "utf-8"
+        except UnicodeDecodeError:
+            txt = data.decode("latin-1")
+            self.enc = "latin-1"
+        lines = []
+        i = 0
+        n = len(txt)
+        crlf = lf = cr = 0
+        while i < n:
+            j = i
+            while j < n and txt[j] not in "\r\n":
+                j += 1
+            if j >= n:
+                lines.append([txt[i:], ""])
+                break
+            if txt[j] == "\r" and j + 1 < n and txt[j + 1] == "\n":
+                lines.append([txt[i:j], "\r\n"])
+                crlf += 1
+                i = j + 2
+            elif txt[j] == "\r":
+                lines.append([txt[i:j], "\r"])
+                cr += 1
+                i = j + 1
+            else:
+                lines.append([txt[i:j], "\n"])
+                lf += 1
+                i = j + 1
+        if not lines or lines[-1][1] != "":
+            lines.append(["", ""])          # the (empty) text after the last line ending
+        self.lines = lines
+        if crlf >= lf and crlf >= cr and crlf > 0:
+            self.eol = "\r\n"
+        elif cr > lf:
+            self.eol = "\r"
+        else:
+            self.eol = "\n"
+        self.mixed = sum(1 for x in (crlf, lf, cr) if x) > 1
+
+    def encoded(self):
+        txt = "".join(t + e for t, e in self.lines)
+        b = txt.encode(self.enc, "strict")
+        if self.bom:
+            b = b"\xef\xbb\xbf" + b
+        return b
+
+    def save(self):
+        try:
+            data = self.encoded()
+        except UnicodeEncodeError:
+            self.info("Salva", "Il file e' in Latin-1 e contiene caratteri che Latin-1 non puo' scrivere.\nToglili e riprova: il file non e' stato toccato.")
+            return False
+        d = os.path.dirname(self.path) or "."
+        tmp = os.path.join(d, TMP_PREFIX + os.path.basename(self.path))
+        try:
+            if not self.backup_done and self.orig is not None:
+                bak = self.path + ".bak"
+                with open(bak + ".tmp", "wb") as f:
+                    f.write(self.orig)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(bak + ".tmp", bak)
+                self.backup_done = True
+            with open(tmp, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                fd = os.open(tmp, os.O_RDONLY)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                os.close(fd)
+            except (OSError, AttributeError):
+                pass
+            with open(tmp, "rb") as f:
+                back = f.read()
+            if back != data:
+                raise OSError(5, "il file riletto non e' uguale a quello scritto")
+            try:
+                os.chmod(tmp, os.stat(self.path).st_mode & 0o7777)
+            except OSError:
+                pass
+            os.replace(tmp, self.path)
+            os.sync()
+        except OSError as e:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            self.info("Salva", "Salvataggio NON riuscito: %s\nIl file originale non e' stato toccato." % (e.strerror or e))
+            return False
+        self.orig = data
+        self.modified = False
+        self.msg = "Salvato (%d righe). Copia dell'originale: %s.bak" % (len(self.lines), os.path.basename(self.path))
+        return True
+
+    # ---- modal helpers
+    def modal(self, w):
+        self.ui.bg = self.draw
+        try:
+            w.run()
+            return 0, ""
+        except Quit as q:
+            return q.code, q.out
+        finally:
+            self.ui.bg = None
+
+    def info(self, title, text):
+        self.modal(MsgBox(self.ui, {"title": title}, text, 20, 74, "msgbox"))
+
+    def ask_field(self, title, label, value):
+        f = [{"label": label, "ly": 1, "lx": 1, "val": value, "iy": 1, "ix": len(label) + 2,
+              "flen": 50, "ilen": 200, "type": 0}]
+        rc, out = self.modal(Form(self.ui, {"title": title}, "", 8, 70, 1, f))
+        if rc != 0:
+            return None
+        return out[:-1] if out.endswith("\n") else out
+
+    # ---- display helpers
+    def dcol(self, text, cx):
+        """display column of character index cx"""
+        c = 0
+        for ch in text[:cx]:
+            c = (c // TAB + 1) * TAB if ch == "\t" else c + 1
+        return c
+
+    def cidx(self, text, col):
+        """character index at display column col"""
+        c = 0
+        for i, ch in enumerate(text):
+            nc = (c // TAB + 1) * TAB if ch == "\t" else c + 1
+            if nc > col:
+                return i
+            c = nc
+        return len(text)
+
+    def draw(self):
+        ui = self.ui
+        cols, rows = ui.cols, ui.rows
+        ui.fill(0, 0, cols, rows, A_ED)
+        ui.fill(0, 0, cols, 1, A_ED_TOP)
+        title = " Editor: " + self.path
+        ui.put(0, 0, title[:cols - 2], A_ED_TOPHI)
+        eh = rows - 3
+        self.eh = eh
+        self.cy = max(0, min(self.cy, len(self.lines) - 1))
+        self.cx = max(0, min(self.cx, len(self.lines[self.cy][0])))
+        if self.cy < self.top:
+            self.top = self.cy
+        if self.cy >= self.top + eh:
+            self.top = self.cy - eh + 1
+        dc = self.dcol(self.lines[self.cy][0], self.cx)
+        if dc < self.left:
+            self.left = max(0, dc - 10)
+        if dc >= self.left + cols - 1:
+            self.left = dc - cols + 11
+        for i in range(eh):
+            n = self.top + i
+            if n >= len(self.lines):
+                break
+            t = self.lines[n][0]
+            col = 0
+            for ci, ch in enumerate(t):
+                w = (col // TAB + 1) * TAB - col if ch == "\t" else 1
+                for k in range(w):
+                    sx = col + k - self.left
+                    if 0 <= sx < cols:
+                        if ch == "\t":
+                            ui.put(sx, 1 + i, " ", A_ED)
+                        elif ch < " " or ch == "\x7f":
+                            ui.put(sx, 1 + i, "\u00b7" if not ui.ascii else ".", A_ED_CTRL)
+                        else:
+                            a = A_ED
+                            if self.found and self.found[0] == n and self.found[1] <= ci < self.found[1] + len(self.find):
+                                a = A_ED_FOUND
+                            ui.put(sx, 1 + i, ch, a)
+                col += w
+        # text cursor
+        sx = dc - self.left
+        sy = 1 + self.cy - self.top
+        if 0 <= sx < cols and 0 <= sy < rows:
+            ui.put(sx, sy, ui.buf[sy][sx][0], A_ED_CUR)
+            ui.caret = (sx, sy)
+        eolname = {"\r\n": "CR LF (Windows)", "\n": "LF (Linux)", "\r": "CR (Mac)"}[self.eol]
+        if self.mixed:
+            eolname += " misti"
+        st = " Riga %d/%d  Col %d  %s  %s  %s%s" % (self.cy + 1, len(self.lines), dc + 1,
+                                                  "SOV" if self.overwrite else "INS", eolname,
+                                                  "UTF-8" if self.enc == "utf-8" else "Latin-1",
+                                                  "  MODIFICATO" if self.modified else "")
+        ui.fill(0, rows - 2, cols, 1, A_ED_STATUS)
+        ui.put(0, rows - 2, st, A_ED_STATUS, cols)
+        if self.msg:
+            m = " " + self.msg + " "
+            ui.put(max(0, cols - len(m) - 1), 0, m, A_ED_TOPHI, cols)
+        self.keyrects = msui.draw_keybar(ui, self.KEYS, rows - 1, A_ED_KEYS)
+
+    # ---- editing
+    def line(self):
+        return self.lines[self.cy][0]
+
+    def set_line(self, t):
+        self.lines[self.cy][0] = t
+        self.modified = True
+
+    def insert(self, ch):
+        t = self.line()
+        if self.overwrite and self.cx < len(t):
+            t = t[:self.cx] + ch + t[self.cx + 1:]
+        else:
+            t = t[:self.cx] + ch + t[self.cx:]
+        self.set_line(t)
+        self.cx += 1
+
+    def newline(self):
+        t, e = self.lines[self.cy]
+        self.lines[self.cy] = [t[:self.cx], e if e else self.eol]
+        if e == "":
+            # splitting the last line: the new last line has no line ending, like before
+            self.lines.insert(self.cy + 1, [t[self.cx:], ""])
+        else:
+            self.lines[self.cy][1] = self.eol
+            self.lines.insert(self.cy + 1, [t[self.cx:], e])
+        self.cy += 1
+        self.cx = 0
+        self.modified = True
+
+    def backspace(self):
+        if self.cx > 0:
+            t = self.line()
+            self.set_line(t[:self.cx - 1] + t[self.cx:])
+            self.cx -= 1
+        elif self.cy > 0:
+            prev = self.lines[self.cy - 1]
+            self.cx = len(prev[0])
+            prev[0] += self.lines[self.cy][0]
+            prev[1] = self.lines[self.cy][1]
+            del self.lines[self.cy]
+            self.cy -= 1
+            self.modified = True
+
+    def delete(self):
+        t = self.line()
+        if self.cx < len(t):
+            self.set_line(t[:self.cx] + t[self.cx + 1:])
+        elif self.cy < len(self.lines) - 1:
+            nxt = self.lines[self.cy + 1]
+            self.lines[self.cy] = [t + nxt[0], nxt[1]]
+            del self.lines[self.cy + 1]
+            self.modified = True
+
+    def delete_line(self):
+        if self.cy == len(self.lines) - 1:
+            self.lines[self.cy][0] = ""       # last line: emptied, the line endings stay as they are
+        else:
+            del self.lines[self.cy]
+        self.cx = 0
+        self.modified = True
+
+    def search(self, again=False):
+        if not again or not self.find:
+            s = self.ask_field("Cerca", "Testo:", self.find)
+            if not s:
+                return
+            self.find = s
+        low = self.find.lower()
+        n = len(self.lines)
+        start_x = self.cx + (1 if again and self.found else 0)
+        for k in range(n + 1):
+            y = (self.cy + k) % n
+            t = self.lines[y][0].lower()
+            i = t.find(low, start_x if k == 0 else 0)
+            if i >= 0:
+                self.cy, self.cx = y, i
+                self.found = (y, i)
+                self.msg = ""
+                return
+        self.found = None
+        self.msg = "\"%s\" non trovato" % self.find
+
+    def goto(self):
+        s = self.ask_field("Vai alla riga", "Riga:", "")
+        if s and s.strip().isdigit():
+            self.cy = max(0, min(len(self.lines) - 1, int(s) - 1))
+            self.cx = 0
+
+    def help(self):
+        self.info("Editor: aiuto", (
+            "Frecce, Home/Fine, PagSu/PagGiu': muovi   Invio: nuova riga\n"
+            "Backspace / Canc: cancella   Tab: tabulazione   Ins: inserisci/sovrascrivi\n"
+            "F2 o Ctrl-S: salva   F3 o Ctrl-F: cerca   F4: cerca ancora\n"
+            "F5 o Ctrl-G: vai alla riga   F8 o Ctrl-Y: cancella la riga\n"
+            "F10 o Esc: esci (se hai modificato chiede se salvare)\n\n"
+            "Mouse: clic = sposta il cursore, rotella = scorri, clic sui tasti in basso.\n\n"
+            "Il file mantiene i suoi a capo (Windows CR LF o Linux LF) e la sua\n"
+            "codifica. Al primo salvataggio l'originale resta in <nome>.bak.\n"
+            "Il salvataggio scrive un file temporaneo, lo rilegge e solo se e'\n"
+            "identico sostituisce il file: un .ini non resta mai mezzo scritto."))
+
+    def quit(self):
+        if not self.modified:
+            raise Quit(0)
+        w = MsgBox(self.ui, {"title": "Esci dall'editor"}, "Il file e' stato modificato.\nVuoi salvare le modifiche?", 9, 60, "msgbox")
+        w.btn = Buttons([("Salva", 10), ("Non salvare", 11), ("Annulla", 255)])
+        rc, _ = self.modal(w)
+        if rc == 10:
+            if self.save():
+                raise Quit(0)
+        elif rc == 11:
+            raise Quit(0)
+
+    def handle(self, ev):
+        if ev[0] == "key":
+            k = ev[1]
+            self.msg = ""
+            if k not in ("f4",):
+                self.found = None
+            n = len(self.lines)
+            if k in ("esc", "f10"):
+                self.quit()
+            elif k == "up":
+                self.cx = self.cidx(self.lines[max(0, self.cy - 1)][0], self.dcol(self.line(), self.cx))
+                self.cy = max(0, self.cy - 1)
+            elif k == "down":
+                self.cx = self.cidx(self.lines[min(n - 1, self.cy + 1)][0], self.dcol(self.line(), self.cx))
+                self.cy = min(n - 1, self.cy + 1)
+            elif k == "left":
+                if self.cx > 0:
+                    self.cx -= 1
+                elif self.cy > 0:
+                    self.cy -= 1
+                    self.cx = len(self.line())
+            elif k == "right":
+                if self.cx < len(self.line()):
+                    self.cx += 1
+                elif self.cy < n - 1:
+                    self.cy += 1
+                    self.cx = 0
+            elif k == "home":
+                self.cx = 0
+            elif k == "end":
+                self.cx = len(self.line())
+            elif k == "pgup":
+                self.cy = max(0, self.cy - (self.eh - 1))
+            elif k == "pgdn":
+                self.cy = min(n - 1, self.cy + (self.eh - 1))
+            elif k == "enter":
+                self.newline()
+            elif k == "bs":
+                self.backspace()
+            elif k == "del":
+                self.delete()
+            elif k == "tab":
+                self.insert("\t")
+            elif k == "ins":
+                self.overwrite = not self.overwrite
+            elif k in ("f2", "ctrl-s"):
+                self.save()
+            elif k in ("f3", "ctrl-f"):
+                self.search()
+            elif k == "f4":
+                self.search(again=True)
+            elif k in ("f5", "ctrl-g"):
+                self.goto()
+            elif k in ("f8", "ctrl-y"):
+                self.delete_line()
+            elif k in ("f1",):
+                self.help()
+            elif len(k) == 1 and k.isprintable():
+                self.insert(k)
+            return
+        if ev[0] == "mouse":
+            kind, b, mx, my = ev[1], ev[2], ev[3], ev[4]
+            if kind == "wheel":
+                self.top = max(0, min(len(self.lines) - 1, self.top - b * 3))
+                self.cy = max(self.top, min(self.cy, self.top + self.eh - 1))
+                return
+            if kind not in ("down", "dbl"):
+                return
+            if b == 3:
+                self.quit()
+                return
+            if my == self.ui.rows - 1:
+                for x, kw, key in self.keyrects:
+                    if x <= mx < x + kw:
+                        self.handle(("key", key))
+                return
+            if 1 <= my < 1 + self.eh:
+                y = self.top + my - 1
+                if y < len(self.lines):
+                    self.cy = y
+                    self.cx = self.cidx(self.lines[y][0], mx + self.left)
+
+    def run(self):
+        ui = self.ui
+        try:
+            while True:
+                ui.resized()
+                ui.clear_buf()
+                self.draw()
+                ui.flush()
+                for ev in ui.events(1.0):
+                    self.handle(ev)
+        except Quit:
+            return
+
+
+def main(argv):
+    import msfm
+    if not os.path.isfile(argv[0]) or not msfm.is_text_file(argv[0]):
+        print("Non e' un file di testo: non lo apro per non rovinarlo (%s)." % argv[0])
+        return 1
+    if os.path.getsize(argv[0]) > 2 * 1024 * 1024:
+        print("File troppo grande per l'editor (massimo 2 MB).")
+        return 1
+    ui = msui.UI()
+    try:
+        Editor(ui, argv[0]).run()
+    finally:
+        ui.close(clear=True)
+    return 0
+PYEDEOF
+read -r -d '' MS_PY_FMT <<'PYFMTEOF'
+# msfmt: format a USB disk (FAT16, FAT32, exFAT, Linux ext4).
+# Only USB disks (/sys/block/sdX behind a USB controller), never the micro SD
+# or a disk holding /media/fat or /. Two confirmations: OK on a warning with
+# "No" preselected, then typing the disk name. One MBR partition, then mkfs.
+import os
+import re
+import time
+import subprocess
+from msui import wrap
+import msui
+
+FS = {
+    "fat32": ("FAT32", "c", "vfat"),
+    "exfat": ("exFAT", "7", "exfat"),
+    "fat16": ("FAT16", "e", "vfat"),
+    "ext4": ("Linux ext4", "83", "ext4"),
+}
+GIB = 1024 ** 3
+
+
+def sys_block():
+    return os.environ.get("MS_SYS_BLOCK", "/sys/block")
+
+
+def dev_dir():
+    return os.environ.get("MS_DEV_DIR", "/dev")
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def log(msg):
+    p = os.environ.get("MS_UI_LOG", "")
+    if p:
+        try:
+            with open(p, "a") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " format: " + msg + "\n")
+        except OSError:
+            pass
+
+
+def mounts_of(disk):
+    """[(source, mountpoint, fstype)] for the disk and its partitions"""
+    import msfm
+    d = dev_dir() + "/" + disk
+    res = []
+    for src, mp, fs in msfm.read_mounts():
+        if src == d or (src.startswith(d) and src[len(d):].isdigit()):
+            res.append((src, mp, fs))
+    return res
+
+
+def usb_disks():
+    """-> [dict(name, size, model, mounts, reason)] ; reason != "" = not allowed"""
+    res = []
+    base = os.path.realpath(os.environ.get("MS_BASE", "/media/fat"))
+    try:
+        names = sorted(os.listdir(sys_block()))
+    except OSError:
+        names = []
+    for n in names:
+        if not re.match(r"^sd[a-z]{1,2}$", n):
+            continue
+        real = os.path.realpath(os.path.join(sys_block(), n))
+        if "/usb" not in real:
+            continue
+        size = int(rd(os.path.join(sys_block(), n, "size"), "0") or 0) * 512
+        model = (rd(os.path.join(sys_block(), n, "device", "vendor")) + " " +
+                 rd(os.path.join(sys_block(), n, "device", "model"))).strip() or "disco USB"
+        mts = mounts_of(n)
+        reason = ""
+        for _, mp, _ in mts:
+            if os.path.realpath(mp) in (base, "/") or mp in ("/", base):
+                reason = "contiene la SD di sistema"
+        if size <= 0:
+            reason = reason or "nessun supporto inserito"
+        res.append({"name": n, "size": size, "model": model, "mounts": mts, "reason": reason})
+    return res
+
+
+def run(args, stdin_data=None, timeout=1800):
+    log("run: " + " ".join(args))
+    try:
+        p = subprocess.run(args, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, universal_newlines=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("  failed: %s" % e)
+        return 127, str(e)
+    if p.stdout:
+        log("  " + p.stdout.strip().replace("\n", "\n  "))
+    log("  rc=%d" % p.returncode)
+    return p.returncode, p.stdout or ""
+
+
+class FormatError(Exception):
+    pass
+
+
+class Steps:
+    """progress window without "stop": a format must never be left half done"""
+
+    def __init__(self, fm, title, total):
+        self.fm = fm
+        self.title = title
+        self.total = total
+        self.n = 0
+
+    def step(self, text):
+        self.n += 1
+        ui = self.fm.ui
+        ui.resized()
+        ui.clear_buf()
+        w = min(76, ui.cols - 4)
+        h = 9
+        x = (ui.cols - w) // 2
+        y = (ui.rows - h) // 2
+        ui.window(x, y, w, h, self.title)
+        for i, l in enumerate(wrap("Passo %d di %d: %s\nNon scollegare il disco e non spegnere la MiSTer." % (self.n, self.total, text), w - 4)[:4]):
+            ui.put(x + 2, y + 1 + i, l, msui.A_WIN, w - 4)
+        bw = w - 8
+        pct = self.n * 100 // self.total
+        fill = bw * pct // 100
+        for i, ch in enumerate(("%d%%" % pct).center(bw)):
+            ui.put(x + 4 + i, y + 6, ch, msui.A_BAR if i < fill else msui.A_WIN)
+        ui.flush()
+        ui.events(0)
+
+
+def mkfs_args(kind, label, part):
+    if kind == "fat32":
+        return ["mkfs.vfat", "-F", "32", "-n", label, part]
+    if kind == "fat16":
+        return ["mkfs.vfat", "-F", "16", "-n", label, part]
+    if kind == "exfat":
+        # exfatprogs: -L label ; old exfat-utils: -n label
+        _, out = run(["mkfs.exfat", "--help"], timeout=20)
+        opt = "-L" if ("-L" in out or "volume-label" in out) else "-n"
+        return ["mkfs.exfat", opt, label, part]
+    return ["mkfs.ext4", "-F", "-L", label, part]
+
+
+def valid_label(kind, label):
+    if kind in ("fat32", "fat16"):
+        return re.match(r"^[A-Z0-9_-]{1,11}$", label) is not None
+    if kind == "exfat":
+        return re.match(r"^[A-Za-z0-9_-]{1,11}$", label) is not None
+    return re.match(r"^[A-Za-z0-9_-]{1,16}$", label) is not None
+
+
+def wipe(path, nbytes):
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        z = b"\0" * (1024 * 1024)
+        left = nbytes
+        while left > 0:
+            n = os.write(fd, z[:min(left, len(z))])
+            left -= n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def free_mountpoint(prefer):
+    import msfm
+    media = os.environ.get("MS_MEDIA", "/media")
+    used = set(mp for _, mp, _ in msfm.read_mounts())
+    for mp in prefer:
+        if mp not in used:
+            return mp
+    for i in range(8):
+        mp = "%s/usb%d" % (media, i)
+        if mp not in used:
+            return mp
+    return media + "/usb7"
+
+
+def do_format(fm, disk, kind, label):
+    name = disk["name"]
+    dev = dev_dir() + "/" + name
+    part = dev + "1"
+    old_mps = [mp for _, mp, _ in disk["mounts"]]
+    st = Steps(fm, "Formattazione di %s (%s)" % (name, FS[kind][0]), 7)
+    log("start %s %s label=%s size=%d mounts=%s" % (name, kind, label, disk["size"], old_mps))
+    # 1. unmount every partition (also a disk mounted twice)
+    st.step("smonto il disco")
+    os.sync()
+    for src, mp, _ in sorted(mounts_of(name), key=lambda m: -len(m[1])):
+        rc, out = run(["umount", mp], timeout=60)
+        if rc != 0:
+            raise FormatError("Non riesco a smontare %s (in uso?): %s\nNessun dato e' stato toccato." % (mp, out.strip()[:200]))
+    if mounts_of(name):
+        raise FormatError("Il disco risulta ancora montato.\nNessun dato e' stato toccato.")
+    # 2. clear the old partition table / file system signatures
+    st.step("cancello la vecchia tabella delle partizioni")
+    try:
+        wipe(dev, 1024 * 1024)
+    except OSError as e:
+        raise FormatError("Scrittura sul disco non riuscita: %s" % (e.strerror or e))
+    # 3. one primary partition over the whole disk (MBR)
+    st.step("creo la partizione (%s)" % FS[kind][0])
+    rc, out = run(["sfdisk", dev], stdin_data="label: dos\nstart=2048, type=%s\n" % FS[kind][1], timeout=120)
+    if rc != 0:
+        raise FormatError("Creazione della partizione non riuscita:\n%s" % out.strip()[-400:])
+    # 4. wait for the partition device; the system may auto-mount it: unmount again
+    st.step("attendo la nuova partizione")
+    end = time.time() + 15
+    while time.time() < end and not os.path.exists(part):
+        time.sleep(0.3)
+    if not os.path.exists(part):
+        run(["blockdev", "--rereadpt", dev], timeout=30)
+        end = time.time() + 10
+        while time.time() < end and not os.path.exists(part):
+            time.sleep(0.3)
+    if not os.path.exists(part):
+        raise FormatError("La partizione %s non e' comparsa.\nScollega e ricollega il disco, poi riprova." % part)
+    time.sleep(1.5)
+    for src, mp, _ in mounts_of(name):
+        run(["umount", mp], timeout=60)
+    if mounts_of(name):
+        raise FormatError("La nuova partizione e' stata montata dal sistema e non si smonta.\nScollega e ricollega il disco, poi riprova.")
+    try:
+        wipe(part, 4 * 1024 * 1024)
+    except OSError as e:
+        raise FormatError("Scrittura sulla partizione non riuscita: %s" % (e.strerror or e))
+    # 5. file system
+    st.step("creo il file system %s (puo' richiedere qualche minuto)" % FS[kind][0])
+    rc, out = run(mkfs_args(kind, label, part), stdin_data="", timeout=3600)
+    if rc != 0:
+        raise FormatError("Formattazione non riuscita:\n%s" % out.strip()[-400:])
+    os.sync()
+    # 6. mount it again where it was (or the first free /media/usbN), unless the
+    #    system already did it (never mount the same disk twice)
+    st.step("rimonto il disco")
+    time.sleep(2)
+    already = mounts_of(name)
+    if already:
+        log("done %s, mounted by the system at %s" % (name, already[0][1]))
+        st.step("fatto")
+        return already[0][1]
+    mp = free_mountpoint(old_mps)
+    if not os.path.isdir(mp):
+        try:
+            os.makedirs(mp)
+        except OSError:
+            pass
+    rc, out = run(["mount", "-t", FS[kind][2], part, mp], timeout=60)
+    mounted = rc == 0 and any(m == mp for _, m, _ in mounts_of(name))
+    # 7. done
+    st.step("fatto")
+    log("done %s mounted=%s at %s" % (name, mounted, mp))
+    return mp if mounted else ""
+
+
+def format_ui(fm):
+    disks = usb_disks()
+    ok = [d for d in disks if not d["reason"]]
+    if not disks:
+        fm.info("Formatta", "Nessun disco USB collegato.\n(La micro SD interna non si puo' formattare da qui.)")
+        return
+    items = []
+    for i, d in enumerate(disks):
+        mts = ", ".join(os.path.basename(mp) for _, mp, _ in d["mounts"]) or "non montato"
+        items.append((str(i + 1), "%-4s %-22s %7s  %s" % (d["name"], d["model"][:22], fmt_size(d["size"]),
+                                                         ("NON FORMATTABILE: " + d["reason"]) if d["reason"] else mts)))
+    c = fm.menu("Formatta un disco USB", "Scegli il disco da formattare. TUTTI i suoi dati verranno cancellati.", items)
+    if c is None:
+        return
+    disk = disks[int(c) - 1]
+    if disk["reason"]:
+        fm.info("Formatta", "%s non si puo' formattare: %s." % (disk["name"], disk["reason"]))
+        return
+    if not ok:
+        return
+    fitems = [("fat32", "FAT32  - consigliato: va ovunque (file fino a 4 GB)"),
+              ("exfat", "exFAT  - file anche piu' grandi di 4 GB, va su Windows e Mac")]
+    if disk["size"] <= 2 * GIB:
+        fitems.append(("fat16", "FAT16  - vecchio formato, solo dischi fino a 2 GB"))
+    fitems.append(("ext4", "Linux ext4 - solo MiSTer / Linux (Windows non lo legge)"))
+    kind = fm.menu("Formatta %s" % disk["name"], "Formato per %s (%s, %s):" % (disk["name"], disk["model"], fmt_size(disk["size"])), fitems, default="fat32")
+    if kind is None:
+        return
+    label = fm.input("Nome del disco", "Nome (etichetta) del disco: lettere, numeri, _ e -, al massimo %d caratteri." % (16 if kind == "ext4" else 11),
+                     "Nome:", "MISTER", maxlen=16)
+    if label is None:
+        return
+    label = label.strip()
+    if kind in ("fat32", "fat16"):
+        label = label.upper()
+    if not valid_label(kind, label):
+        fm.info("Formatta", "Nome non valido: usa solo lettere, numeri, _ e -, al massimo %d caratteri." % (16 if kind == "ext4" else 11))
+        return
+    warn = ""
+    for _, mp, _ in disk["mounts"]:
+        if os.path.isdir(os.path.join(mp, "games", "mame")) or os.path.isdir(os.path.join(mp, "mame")):
+            warn = "\nATTENZIONE: su questo disco ci sono le ROM MAME (games/mame)!"
+    used = ""
+    for _, mp, _ in disk["mounts"]:
+        try:
+            s = os.statvfs(mp)
+            used = "\nOra contiene %s di dati." % fmt_size((s.f_blocks - s.f_bfree) * s.f_frsize)
+        except OSError:
+            pass
+        break
+    txt = ("Stai per FORMATTARE:\n\n  %s  %s  %s\n  montato in: %s\n\nformato: %s   nome: %s\n%s%s\n\n"
+           "TUTTI I DATI DEL DISCO VERRANNO CANCELLATI per sempre.\nVuoi continuare?") % (
+        disk["name"], disk["model"], fmt_size(disk["size"]),
+        ", ".join(mp for _, mp, _ in disk["mounts"]) or "non montato", FS[kind][0], label, used, warn)
+    if not fm.ask("ATTENZIONE: formattazione", txt, defaultno=True, yes="Continua", no="Annulla"):
+        return
+    typed = fm.input("Conferma finale", "Per confermare scrivi il nome del disco: %s\n(qualsiasi altra cosa annulla)" % disk["name"], "Disco:", "", maxlen=8)
+    if typed is None or typed.strip() != disk["name"]:
+        fm.info("Formatta", "Formattazione annullata: non e' stato toccato niente.")
+        return
+    # the disk must be the same one (not swapped meanwhile)
+    again = [d for d in usb_disks() if d["name"] == disk["name"]]
+    if not again or again[0]["size"] != disk["size"] or again[0]["reason"]:
+        fm.info("Formatta", "Il disco e' cambiato nel frattempo: formattazione annullata.")
+        return
+    try:
+        mp = do_format(fm, again[0], kind, label)
+    except FormatError as e:
+        log("error: %s" % e)
+        fm.info("Formattazione NON riuscita", str(e))
+        return
+    if mp:
+        fm.info("Formattazione riuscita", "%s formattato in %s (nome %s) e montato in %s." % (disk["name"], FS[kind][0], label, mp))
+    else:
+        fm.info("Formattazione riuscita", "%s formattato in %s (nome %s).\nNon sono riuscito a rimontarlo: scollegalo e ricollegalo." % (disk["name"], FS[kind][0], label))
+
+
+def fmt_size(n):
+    if n >= GIB:
+        return "%.1f GB" % (n / 1e9)
+    return "%d MB" % (n // 1000000)
+PYFMTEOF
+
+# ----- windows with USB mouse (msui engine) --------------------------
+# Every "dialog" call of the script goes to the msui engine (python, same
+# options and exit codes as dialog) unless interface=dialog in the settings,
+# MS_UI=dialog in the environment or the engine failed (exit 99: then the
+# real dialog is used for the rest of the run).
+ms_ui_engine_on() {
+   [ "${MS_UI:-$MS_CFG_UI}" != dialog ] || return 1
+   [ ! -e "$MS_WORK/.ui_failed.$$" ] || return 1
+   return 0
+}
+
+ms_ui_prepare() {  # engine files in MS_WORK/ui (written only when they changed) -> MS_UI_PY
+   local d="$MS_WORK/ui" f v changed=0
+   MS_UI_PY=$(ms_python); [ -n "$MS_UI_PY" ] || return 1
+   [ -n "${MS_PY_UI:-}" ] || return 1
+   mkdir -p "$d" 2>/dev/null || return 1
+   for f in msui msfm msed msfmt; do
+      case "$f" in
+         msui) v="$MS_PY_UI" ;; msfm) v="$MS_PY_FM" ;; msed) v="$MS_PY_ED" ;; *) v="$MS_PY_FMT" ;;
+      esac
+      [ -n "$v" ] || return 1
+      # stderr is the result channel of dialog(): nothing here may write to it
+      # (printf gets "Broken pipe" when cmp stops at the first difference)
+      { printf '%s\n' "$v" | cmp -s - "$d/$f.py"; } 2>/dev/null && continue
+      if ! { printf '%s\n' "$v" > "$d/$f.py.tmp.$$" && mv -f -- "$d/$f.py.tmp.$$" "$d/$f.py"; } 2>/dev/null; then
+         rm -f -- "$d/$f.py.tmp.$$" 2>/dev/null; return 1
+      fi
+      changed=1
+   done
+   [ "$changed" = 0 ] || rm -rf -- "$d/__pycache__" 2>/dev/null
+   return 0
+}
+
+ms_ui_run() {  # msui arguments... (dialog compatible)
+   local asc="${MS_UI_ASCII:-}"
+   if [ -z "$asc" ]; then
+      case "${MS_CFG_UI_BORDERS:-auto}" in ascii) asc=1 ;; lines) asc=0 ;; esac
+   fi
+   MS_UI_SCRIPT_PID=$$ MS_UI_LOCALE="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" MS_UI_ASCII="$asc" MS_UI_LOG="$MS_LOG" MS_MOUSE_SPEED="${MS_CFG_MOUSE_SPEED:-3}" \
+      "$MS_UI_PY" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); import msui; msui.entry()' "$MS_WORK/ui" "$@"
+}
+
+dialog() {
+   local rc
+   if ms_ui_engine_on && ms_ui_prepare 2>/dev/null; then
+      ms_ui_run "$@"; rc=$?
+      [ "$rc" -ne 99 ] && return "$rc"
+      : > "$MS_WORK/.ui_failed.$$" 2>/dev/null
+      ms_log "msui window engine failed: using dialog for the rest of this run"
+   fi
+   type -P dialog >/dev/null 2>&1 || return 255   # the real program, not this function
+   command dialog "$@"
+}
+
+# ----- "Gestione risorse": file manager, text editor, USB format ---------------
+ms_menu_files() {
+   local rc
+   if ! ms_ui_prepare; then
+      ms_ui_msg "$MS_TITLE" "Gestione risorse non disponibile: serve python3 (c'e' sempre sulla MiSTer)."
+      return 1
+   fi
+   ms_log "file manager opened"
+   ms_ui_run --filemanager; rc=$?
+   clear 2>/dev/null
+   if [ "$rc" -eq 99 ]; then
+      ms_ui_msg "$MS_TITLE" "Gestione risorse: errore interno (dettagli nel registro tecnico)."
+      return 1
+   fi
+   return 0
+}
+
+ms_edit_file() {  # file : DOS style editor on one file
+   [ -f "$1" ] || { echo "File non trovato: $1"; return 1; }
+   ms_ui_prepare || { echo "Editor non disponibile: serve python3."; return 1; }
+   ms_ui_run --edit "$1"
+}
+
 # =============================================================================
 #  User interface (dialog when available, plain text otherwise)
 # =============================================================================
 MS_TITLE="Insert-Coin - ROM MAME"
 
-ms_have_dialog() { [ -z "$MS_NO_DIALOG" ] && command -v dialog >/dev/null 2>&1; }
+ms_have_dialog() {
+   [ -z "$MS_NO_DIALOG" ] || return 1
+   command -v dialog >/dev/null 2>&1 && return 0
+   ms_ui_engine_on && ms_ui_prepare     # no dialog installed: the mouse windows are enough
+}
 
 ms_ui_msg() {
    if ms_have_dialog; then dialog --title "$1" --msgbox "$2" 20 74
@@ -2947,7 +6580,10 @@ ms_menu_settings() {
          rb  "Rilettura dal dispositivo dopo la scrittura: $(ms_onoff "$MS_CFG_VERIFY_READBACK")" \
          ret "Tentativi per ogni ROM: $MS_CFG_RETRIES" \
          ic  "Usa la destinazione anche in update_all_insertcoin: $(ms_onoff "$MS_CFG_USE_IN_INSERTCOIN")" \
-         dup "Elimina duplicati dopo il download: $(ms_onoff "$MS_CFG_DUP_AFTER_DOWNLOAD")") || return 0
+         dup "Elimina duplicati dopo il download: $(ms_onoff "$MS_CFG_DUP_AFTER_DOWNLOAD")" \
+         ui  "Finestre: $([ "$MS_CFG_UI" = dialog ] && echo "classiche (solo tastiera)" || echo "nuove con mouse")" \
+         msp "Velocita' del mouse: $MS_CFG_MOUSE_SPEED (1 lento - 5 veloce)" \
+         brd "Bordi delle finestre: $(case "$MS_CFG_UI_BORDERS" in lines) echo "linee" ;; ascii) echo "semplici + - |" ;; *) echo "automatico" ;; esac)") || return 0
       case "$c" in
          md5) MS_CFG_VERIFY_MD5=$(( 1 - MS_CFG_VERIFY_MD5 )) ;;
          zip) MS_CFG_VERIFY_ZIP=$(( 1 - MS_CFG_VERIFY_ZIP )) ;;
@@ -2955,6 +6591,9 @@ ms_menu_settings() {
          ret) MS_CFG_RETRIES=$(( MS_CFG_RETRIES % 5 + 1 )) ;;
          ic)  MS_CFG_USE_IN_INSERTCOIN=$(( 1 - MS_CFG_USE_IN_INSERTCOIN )) ;;
          dup) MS_CFG_DUP_AFTER_DOWNLOAD=$(( 1 - MS_CFG_DUP_AFTER_DOWNLOAD )) ;;
+         ui)  if [ "$MS_CFG_UI" = dialog ]; then MS_CFG_UI=mouse; else MS_CFG_UI=dialog; fi ;;
+         msp) MS_CFG_MOUSE_SPEED=$(( MS_CFG_MOUSE_SPEED % 5 + 1 )) ;;
+         brd) case "$MS_CFG_UI_BORDERS" in auto) MS_CFG_UI_BORDERS=lines ;; lines) MS_CFG_UI_BORDERS=ascii ;; *) MS_CFG_UI_BORDERS=auto ;; esac ;;
       esac
       ms_config_save || ms_ui_msg "$MS_TITLE" "Errore nel salvataggio di $MS_INI"
    done
@@ -3164,6 +6803,7 @@ ms_main_menu() {
          2 "Scarica / aggiorna ROM MAME (solo MAME)" \
          I "Insert-Coin: setup e aggiornamento (core, MRA, Neo Geo...)" \
          C "Impostazioni CRT (uscita VGA 15/31 kHz)" \
+         G "Gestione risorse: file SD / USB, editor di testo, formatta USB" \
          3 "Verifica integrita' ROM presenti" \
          4 "Cerca ed elimina duplicati" \
          5 "Migra cartella games/mame su un'altra periferica" \
@@ -3176,6 +6816,7 @@ ms_main_menu() {
          1) ms_menu_device ;;
          I) ms_menu_insertcoin ;;
          C) ms_menu_crt ;;
+         G) ms_menu_files ;;
          2) ms_run_gauge "Download ROM MAME" ms_download_all
             ms_show_output "Esito download" ;;
          3) vm=$(ms_ui_menu "Verifica integrita' ROM" "La verifica veloce rilegge solo le ROM nuove o cambiate dall'ultimo controllo (database).\nQuella completa rilegge tutto (lenta)." \
@@ -3217,6 +6858,7 @@ ms_main_menu() {
 ms_main() {
    ms_config_load
    ms_ic_recover
+   rm -f -- "$MS_WORK"/.ui_failed.* 2>/dev/null
    case "${1:-}" in
       "")               ms_crt_check_pending; ms_main_menu ;;
       --download)       ms_download_all ;;
@@ -3227,6 +6869,8 @@ ms_main() {
       --ic-update)      ms_ic_update ;;
       --ic-install)     ms_ic_install ;;
       --crt)            exec 3>&1; ms_menu_crt ;;
+      --files)          ms_menu_files ;;
+      --edit)           ms_edit_file "${2:-}" ;;
       --crt-off)        rm -f -- "$MS_WORK/crt_pending"; ms_crt_write off && echo "Impostazioni CRT tolte da $MS_MISTER_INI" ;;
       --neogeo)         MS_PACK_COPY_OK=0; [ "${2:-}" = "--copy" ] && MS_PACK_COPY_OK=1; ms_pack_job neo ;;
       --gnw)            MS_PACK_COPY_OK=0; [ "${2:-}" = "--copy" ] && MS_PACK_COPY_OK=1; ms_pack_job gnw ;;
