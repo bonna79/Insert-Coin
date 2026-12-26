@@ -49,7 +49,7 @@ You only need to copy **one file** into the `Scripts` folder of the micro SD car
 
 ### Option A: from a computer
 
-1. Open the [script page](../../Scripts/insertcoin_mame_storage.sh) and press the **Download raw file** button (the down arrow at the top right).
+1. [Download the script](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh). The link always gives you the latest version; what's new is on the [release page](https://github.com/bonna79/Insert-Coin/releases/latest).
 2. Copy the file `insertcoin_mame_storage.sh` into the `Scripts` folder of the micro SD card. There are two ways to do it:
    - switch off the MiSTer, put the micro SD card in your computer and copy the file;
    - or leave the card where it is, connect to the MiSTer with an SFTP program such as FileZilla or WinSCP, and copy the file to `/media/fat/Scripts/`. Unless you changed them, the user is `root` and the password is `1`.
@@ -61,7 +61,7 @@ The name must stay exactly `insertcoin_mame_storage.sh`. Don't open and save the
 Connect to the MiSTer over SSH and paste this line:
 
 ```bash
-curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://raw.githubusercontent.com/bonna79/Insert-Coin/main/Scripts/insertcoin_mame_storage.sh
+curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh
 ```
 
 ## 4. First run, step by step

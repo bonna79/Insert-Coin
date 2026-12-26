@@ -5,6 +5,8 @@
 Uno script unico per installare Insert-Coin e gestire le ROM MAME su micro SD o USB.<br>
 One script to install Insert-Coin and manage MAME ROMs on micro SD or USB.
 
+**⬇️ [Scarica l'ultima versione / Download the latest version](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh)** · [Novità / What's new](https://github.com/bonna79/Insert-Coin/releases/latest)
+
 ![Menu principale / Main menu](.github/guide/img/menu.png)
 
 ---
@@ -31,7 +33,7 @@ I giochi, i core e il menu arcade restano quelli di Insert-Coin ufficiale, scari
 ### Installazione veloce
 
 1. Esegui `update_all` almeno una volta: Insert-Coin crea il suo menu con i giochi già presenti.
-2. Apri [`insertcoin_mame_storage.sh`](Scripts/insertcoin_mame_storage.sh), premi **Download raw file** e copia il file nella cartella `Scripts` della micro SD.
+2. [Scarica `insertcoin_mame_storage.sh`](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh) e copia il file nella cartella `Scripts` della micro SD.
 3. Sulla MiSTer apri **Scripts**, poi **insertcoin_mame_storage**.
 4. Con la voce **1** scegli micro SD o USB.
 5. Con la voce **I** installa Insert-Coin. In **Cosa aggiornare** attiva **Scarica ROM MAME**, poi scegli **R** per avviare.
@@ -76,7 +78,7 @@ The games, the cores and the arcade menu are still those of the official Insert-
 ### Quick install
 
 1. Run `update_all` at least once: Insert-Coin builds its menu from the games already there.
-2. Open [`insertcoin_mame_storage.sh`](Scripts/insertcoin_mame_storage.sh), press **Download raw file** and copy the file to the `Scripts` folder of the micro SD card.
+2. [Download `insertcoin_mame_storage.sh`](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh) and copy the file to the `Scripts` folder of the micro SD card.
 3. On the MiSTer open **Scripts**, then **insertcoin_mame_storage**.
 4. With item **1** choose micro SD or USB.
 5. With item **I** install Insert-Coin. In **Cosa aggiornare** (what to update) turn on **Scarica ROM MAME** (download MAME ROMs), then choose **R** to start.
