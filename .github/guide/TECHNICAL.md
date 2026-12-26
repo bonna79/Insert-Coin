@@ -9,6 +9,12 @@ Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
 `/media/fat/Scripts/insertcoin_mame_storage.sh`). The names below are
 the Italian ones; the menu is available in five languages (item **L**).
 
+`insertcoin_mame_storage_lingue.sh` (1.8.0) is the same script in seven languages:
+it adds real accents, Simplified Chinese (`zh`) and Japanese (`ja`). The console
+has no Chinese or Japanese characters, so the windows draw them on `/dev/fb0` with
+the dots of [GNU Unifont](https://unifoundry.com/unifont/). Where that is not
+possible (15 kHz CRT, classic `dialog` windows) these two languages become English.
+
 | Voce | What it does |
 |---|---|
 | Scegli destinazione | micro SD (`/media/fat`, default) or a mounted USB drive `/media/usb0` … `/media/usb5`; ROMs go to `<device>/games/mame` |
