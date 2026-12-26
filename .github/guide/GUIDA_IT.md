@@ -264,4 +264,4 @@ ROM, giochi e menu Insert-Coin restano dove sono.
 
 ---
 
-Dettagli tecnici e comandi da terminale sono nella [pagina principale](../../README.md#mame-roms-on-micro-sd-or-usb-insertcoin_mame_storagesh) (in inglese). Insert-Coin è un progetto di [funkycochise](https://github.com/funkycochise/Insert-Coin).
+Dettagli tecnici e comandi da terminale sono nelle [note tecniche](TECHNICAL.md) (in inglese). Insert-Coin è un progetto di [funkycochise](https://github.com/funkycochise/Insert-Coin).
