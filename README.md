@@ -1,5 +1,19 @@
 Insert-Coin script for Mister FPGA
 
+## New here? Start with the guide / Sei nuovo? Parti dalla guida
+
+| 🇬🇧 English | 🇮🇹 Italiano |
+|---|---|
+| **[Step-by-step guide](.github/guide/GUIDE_EN.md)**: what you need, how to install it, how to use it, with screenshots | **[Guida passo per passo](.github/guide/GUIDA_IT.md)**: cosa serve, come si installa, come si usa, con le schermate |
+| 1. Run `update_all` at least once | 1. Esegui `update_all` almeno una volta |
+| 2. Copy [`insertcoin_mame_storage.sh`](Scripts/insertcoin_mame_storage.sh) to the `Scripts` folder of the micro SD card | 2. Copia [`insertcoin_mame_storage.sh`](Scripts/insertcoin_mame_storage.sh) nella cartella `Scripts` della micro SD |
+| 3. Open it from the MiSTer *Scripts* menu, item **I**: it installs the official Insert-Coin for you | 3. Aprilo dal menu *Scripts* della MiSTer, voce **I**: installa Insert-Coin ufficiale al posto tuo |
+
+This is the only file you need: the manual installation described below (`downloader.ini`) is not required.
+Ti basta questo file: l'installazione manuale descritta più sotto (`downloader.ini`) non è necessaria.
+
+---
+
 Aims of the projet : 
 
 1. First Main goal is to build a custom folder inside _Arcade Folder. 
@@ -107,13 +121,15 @@ exists among `/media/usb0..5/mame`, `/media/usb0..5/games/mame`,
 which folder is active, warns when another folder takes priority, and offers to
 migrate. No `.mra` has to be edited.
 
-When the script is installed, `update_all_insertcoin` (`update/mame.sh`,
-`update/mame_cv1k.sh`) downloads to the same destination with the same checks
-(can be turned off in *Impostazioni*). If the chosen USB drive is not plugged
-in, the MAME download is skipped instead of filling the SD card. The other
-scripts that touched `/media/fat/games/mame` directly (`neogeo.sh`, `pre.sh`,
-`res.sh`, `install_res.sh`, `install_local.sh`, `suppr_mame_roms.sh`) now use
-the folder MiSTer really reads.
+To update, use menu **I**, item **R** (`--ic-update`): it downloads the MAME ROMs
+to the chosen destination. The official `update_all_insertcoin` (the one installed
+by item **U** or by `update_all`) does not know this setting and always downloads
+the MAME ROMs to the micro SD. Only the modified scripts in this repository
+(`update/mame.sh`, `update/mame_cv1k.sh`, `neogeo.sh`, `pre.sh`, `res.sh`,
+`install_res.sh`, `install_local.sh`, `suppr_mame_roms.sh`) follow the chosen
+destination, or the folder MiSTer really reads, and they are replaced by the
+official ones at the first install / update. With them, if the chosen USB drive
+is not plugged in, the MAME download is skipped instead of filling the SD card.
 
 **Merged ROMs are kept.** A zip that differs from the archive.org copy (for
 example one you merged yourself with several regions / versions of the same
