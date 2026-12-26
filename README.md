@@ -7,6 +7,8 @@ One script to install Insert-Coin and manage MAME ROMs on micro SD or USB.
 
 **⬇️ [Scarica l'ultima versione / Download the latest version](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh)** · [Novità / What's new](https://github.com/bonna79/Insert-Coin/releases/latest)
 
+**🌍 [Versione in 7 lingue / 7 language version (1.8.0)](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage_lingue.sh)**: Italiano, English, Español, Français, Deutsch, 中文, 日本語
+
 ![Menu principale / Main menu](.github/guide/img/menu.png)
 
 ---
@@ -45,6 +47,14 @@ I giochi, i core e il menu arcade restano quelli di Insert-Coin ufficiale, scari
 
 ![Scelta della lingua con le bandiere](.github/guide/img/language.png)
 
+### Versione in 7 lingue
+
+[`insertcoin_mame_storage_lingue.sh`](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage_lingue.sh) è lo stesso script con gli accenti veri in francese, spagnolo e tedesco, e in più il cinese semplificato e il giapponese. Usa le stesse impostazioni, quindi ti basta copiare nella cartella `Scripts` uno dei due file.
+
+![Scelta tra sette lingue](.github/guide/img/language7.png)
+
+Su un CRT a 15 kHz cinese e giapponese non sono disponibili, perché le lettere sono troppo basse. I messaggi fuori dalle finestre, in queste due lingue, sono in inglese.
+
 | Insert-Coin: setup e aggiornamento | Gestione risorse |
 |---|---|
 | ![Menu Insert-Coin](.github/guide/img/insertcoin.png) | ![Gestione risorse](.github/guide/img/files.png) |
@@ -66,6 +76,14 @@ I giochi, i core e il menu arcade restano quelli di Insert-Coin ufficiale, scari
 The windows are available in Italian, English, Spanish, French and German. You choose from the flags the first time you start the script.
 
 ![Choosing the language from the flags](.github/guide/img/language.png)
+
+### 7 language version
+
+[`insertcoin_mame_storage_lingue.sh`](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage_lingue.sh) is the same script with real accents in French, Spanish and German, plus Simplified Chinese and Japanese. It uses the same settings, so you only need one of the two files in the `Scripts` folder.
+
+![Choosing among seven languages](.github/guide/img/language7.png)
+
+On a 15 kHz CRT Chinese and Japanese are not available, because the letters are too low. In these two languages, messages outside the windows are in English.
 
 ### What it adds to the original Insert-Coin
 
