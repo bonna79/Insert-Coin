@@ -26,6 +26,7 @@ One script to install Insert-Coin and manage MAME ROMs on micro SD or USB.
 | **Controllo delle ROM** | no | ogni file scaricato viene verificato. Trova ROM rovinate, mancanti e doppie |
 | **Schermo CRT** | no | testo grande per menu e script sull'uscita VGA |
 | **Mouse USB** | no | sì, in tutte le finestre |
+| **Lingue** | solo inglese | italiano, inglese, spagnolo, francese e tedesco: si sceglie dalle bandiere |
 | **Gestione file** | no | copia, sposta, elimina, modifica testi e formatta chiavette USB |
 
 I giochi, i core e il menu arcade restano quelli di Insert-Coin ufficiale, scaricati dal suo progetto.
@@ -34,13 +35,15 @@ I giochi, i core e il menu arcade restano quelli di Insert-Coin ufficiale, scari
 
 1. Esegui `update_all` almeno una volta: Insert-Coin crea il suo menu con i giochi già presenti.
 2. [Scarica `insertcoin_mame_storage.sh`](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh) e copia il file nella cartella `Scripts` della micro SD.
-3. Sulla MiSTer apri **Scripts**, poi **insertcoin_mame_storage**.
+3. Sulla MiSTer apri **Scripts**, poi **insertcoin_mame_storage**. La prima volta scegli la lingua dalla bandiera; per cambiarla usa la voce **L** o clicca la bandiera in alto a destra.
 4. Con la voce **1** scegli micro SD o USB.
 5. Con la voce **I** installa Insert-Coin. In **Cosa aggiornare** attiva **Scarica ROM MAME**, poi scegli **R** per avviare.
 
 📖 **[Guida completa passo per passo](.github/guide/GUIDA_IT.md)**: cosa serve, primo avvio, tutte le voci del menu e problemi comuni.
 
 ### Schermate
+
+![Scelta della lingua con le bandiere](.github/guide/img/language.png)
 
 | Insert-Coin: setup e aggiornamento | Gestione risorse |
 |---|---|
@@ -60,7 +63,9 @@ I giochi, i core e il menu arcade restano quelli di Insert-Coin ufficiale, scari
 
 `insertcoin_mame_storage.sh` is a script for MiSTer FPGA with on-screen windows, used with a mouse or a keyboard. It builds on the [Insert-Coin](https://github.com/funkycochise/Insert-Coin) project by funkycochise, which creates an arcade menu sorted by manufacturer, system and genre, and adds everything you need to install it and manage its ROMs.
 
-The menus are in Italian. The guide gives the English meaning of every item.
+The windows are available in Italian, English, Spanish, French and German. You choose from the flags the first time you start the script.
+
+![Choosing the language from the flags](.github/guide/img/language.png)
 
 ### What it adds to the original Insert-Coin
 
@@ -71,6 +76,7 @@ The menus are in Italian. The guide gives the English meaning of every item.
 | **ROM checks** | no | every downloaded file is verified. It finds damaged, missing and duplicate ROMs |
 | **CRT screens** | no | large text for the menu and scripts on the VGA output |
 | **USB mouse** | no | yes, in every window |
+| **Languages** | English only | Italian, English, Spanish, French and German, chosen from the flags |
 | **File management** | no | copy, move, delete, edit text files and format USB drives |
 
 The games, the cores and the arcade menu are still those of the official Insert-Coin, downloaded from its project.
@@ -79,9 +85,9 @@ The games, the cores and the arcade menu are still those of the official Insert-
 
 1. Run `update_all` at least once: Insert-Coin builds its menu from the games already there.
 2. [Download `insertcoin_mame_storage.sh`](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh) and copy the file to the `Scripts` folder of the micro SD card.
-3. On the MiSTer open **Scripts**, then **insertcoin_mame_storage**.
+3. On the MiSTer open **Scripts**, then **insertcoin_mame_storage**. The first time, choose your language from the flags; to change it later use item **L** or click the flag in the top right corner.
 4. With item **1** choose micro SD or USB.
-5. With item **I** install Insert-Coin. In **Cosa aggiornare** (what to update) turn on **Scarica ROM MAME** (download MAME ROMs), then choose **R** to start.
+5. With item **I** install Insert-Coin. In **What to update** turn on **Download MAME ROMs**, then choose **R** to start.
 
 📖 **[Full step-by-step guide](.github/guide/GUIDE_EN.md)**: what you need, first run, every menu item and common problems.
 

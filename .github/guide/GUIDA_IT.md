@@ -2,7 +2,7 @@
 
 🇬🇧 [Read this guide in English](GUIDE_EN.md) · [Torna alla pagina principale](../../README.md)
 
-Questa guida è per chi parte da zero. Vale per la versione **1.6.0** dello script `insertcoin_mame_storage.sh`.
+Questa guida è per chi parte da zero. Vale per la versione **1.6.0** dello script `insertcoin_mame_storage.sh`. Dalla **1.7.0** la prima volta lo script chiede la lingua con le bandiere (poi si cambia con la voce **L**); il resto è uguale.
 
 1. [A cosa serve](#1-a-cosa-serve)
 2. [Cosa ti serve](#2-cosa-ti-serve)

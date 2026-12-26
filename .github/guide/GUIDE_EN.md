@@ -4,7 +4,7 @@
 
 This guide is for people starting from scratch. It covers version **1.6.0** of the `insertcoin_mame_storage.sh` script.
 
-**The script's menus are in Italian.** You don't need to know Italian: this guide gives the English meaning of every menu item, and you can choose items by their number or letter.
+**From version 1.7.0 the script speaks English too**: choose the flag the first time you start it, or later with item **L**. The pictures and item names in this guide are still the Italian ones, with their English meaning; the numbers and letters of the items are the same in every language.
 
 1. [What it is for](#1-what-it-is-for)
 2. [What you need](#2-what-you-need)

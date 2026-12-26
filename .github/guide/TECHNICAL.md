@@ -6,7 +6,8 @@ How the script works in detail, and its command-line options. If you only want t
 
 
 Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
-`/media/fat/Scripts/insertcoin_mame_storage.sh`). Menu (Italian):
+`/media/fat/Scripts/insertcoin_mame_storage.sh`). The names below are
+the Italian ones; the menu is available in five languages (item **L**).
 
 | Voce | What it does |
 |---|---|
@@ -21,6 +22,7 @@ Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
 | ROM non usate da MiSTer | for mame folders MiSTer ignores (e.g. the SD after choosing USB): move them to the active folder, delete only the copies already present there, or delete everything (double confirmation, "No" preselected) |
 | Verifica file MRA | checks that every `zip="…"` of every `.mra` exists in the mame folder MiSTer really uses and that the zip contains every part CRC the `.mra` asks for (the `md5` of an `.mra` is computed by MiSTer on the assembled ROM, not on the zip). Dead symbolic links and linked folders are skipped and listed. A database (`mame_storage/mra_db.json`) remembers every .mra and zip already read, so later runs only read what was added or changed |
 | Storico, errori e registro | history of every operation (summaries, newest first), every error recorded, ROM database status (verified, bad, present but never verified, missing) and the technical log |
+| L – Lingua / Language | Italian, English, Spanish, French or German, chosen from the flags (also with a click on the flag in the top right corner of the main menu). Asked the first time the script starts, saved as `language=` in `mame_storage.ini`. From the command line: `--language en`; for one run only: `MS_LANG=en` |
 | Impostazioni | saved immediately in `/media/fat/Scripts/#insertcoin/mame_storage.ini` |
 
 Long jobs (download, verify, duplicates, migration, MRA check) run behind a progress window with a 0–100% bar and the current file; the details are shown at the end.
@@ -156,5 +158,5 @@ longer sticks to the next output line over SSH.
 `--download`, `--verify [--full]`, `--history`, `--db-status`,
 `--duplicates [--yes]`, `--check-mra`, `--insertcoin`, `--ic-install`,
 `--ic-update`, `--neogeo [--copy]`, `--gnw [--copy]`, `--crt`, `--crt-off`,
-`--files`, `--edit FILE`,
+`--files`, `--edit FILE`, `--language [it|en|es|fr|de]`,
 `--print-mame-dir`, `--print-dest`, `--status`, `--help`.
