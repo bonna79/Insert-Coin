@@ -1,8 +1,8 @@
-# Guida: installare e usare lo script Insert-Coin ROM MAME
+# Guida a Insert-Coin Manager
 
-🇬🇧 [Read this guide in English](GUIDE_EN.md) · [Torna alla pagina principale](../../README.md)
+🇬🇧 [Read this guide in English](GUIDE_EN.md) · 📄 [Versione PDF](Insert-Coin_Manager_Guida_IT.pdf) · [Torna alla pagina principale](../../README.md)
 
-Questa guida è per chi parte da zero. Vale per la versione **1.6.0** dello script `insertcoin_mame_storage.sh`. Dalla **1.7.0** la prima volta lo script chiede la lingua con le bandiere (poi si cambia con la voce **L**); il resto è uguale.
+Questa guida è per chi parte da zero. Vale per la versione **1.8.1** dello script `insertcoin_manager.sh`. Fino alla 1.8.0 lo script si chiamava `insertcoin_mame_storage.sh`.
 
 1. [A cosa serve](#1-a-cosa-serve)
 2. [Cosa ti serve](#2-cosa-ti-serve)
@@ -24,7 +24,8 @@ Insert-Coin crea sulla MiSTer un menu arcade ordinato per produttore, sistema e 
 - mette le ROM sulla **micro SD oppure su un disco o una chiavetta USB**, e le sposta dall'una all'altra;
 - scarica, se vuoi, anche le ROM Neo Geo e i Game & Watch;
 - copia, sposta, elimina e modifica i file su micro SD e USB, e formatta le chiavette;
-- rende leggibili menu e script su un **televisore o monitor CRT**.
+- rende leggibili menu e script su un **televisore o monitor CRT**;
+- parla **sette lingue**: italiano, inglese, spagnolo, francese, tedesco, cinese semplificato e giapponese.
 
 Lo script non sostituisce `update_all`, che resta lo strumento con cui la MiSTer scarica i core e i giochi arcade di base.
 
@@ -47,19 +48,19 @@ Devi copiare **un solo file** nella cartella `Scripts` della micro SD. Scegli il
 
 ### Modo A: dal computer
 
-1. [Scarica lo script](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh). Il link porta sempre all'ultima versione; le novità sono nella [pagina della release](https://github.com/bonna79/Insert-Coin/releases/latest).
-2. Copia il file `insertcoin_mame_storage.sh` nella cartella `Scripts` della micro SD. Puoi farlo in due modi:
+1. [Scarica lo script](https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_manager.sh). Il link porta sempre all'ultima versione; le novità sono nella [pagina della release](https://github.com/bonna79/Insert-Coin/releases/latest).
+2. Copia il file `insertcoin_manager.sh` nella cartella `Scripts` della micro SD. Puoi farlo in due modi:
    - spegni la MiSTer, metti la micro SD nel computer e copia il file;
    - oppure, senza togliere la SD, collegati alla MiSTer con un programma SFTP come FileZilla o WinSCP e copia il file in `/media/fat/Scripts/`. Se non li hai cambiati, l'utente è `root` e la password è `1`.
 
-Il nome deve restare esattamente `insertcoin_mame_storage.sh`. Non aprire e salvare il file con il Blocco note di Windows: potrebbe rovinarlo.
+Il nome deve restare esattamente `insertcoin_manager.sh`. Non aprire e salvare il file con il Blocco note di Windows: potrebbe rovinarlo.
 
 ### Modo B: con un comando (SSH)
 
 Collegati alla MiSTer con SSH e incolla questa riga:
 
 ```bash
-curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_mame_storage.sh
+curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_manager.sh https://github.com/bonna79/Insert-Coin/releases/latest/download/insertcoin_manager.sh
 ```
 
 ## 4. Primo avvio, passo per passo
@@ -70,15 +71,19 @@ curl -fL --create-dirs -o /media/fat/Scripts/insertcoin_mame_storage.sh https://
 
 ### Passo 1: apri lo script
 
-Dal menu principale della MiSTer premi `F12`, apri **Scripts** e scegli **insertcoin_mame_storage**. Compare il menu principale:
+Dal menu principale della MiSTer premi `F12`, apri **Scripts** e scegli **insertcoin_manager**. La prima volta lo script chiede la lingua: scegli la bandiera con le frecce e premi `INVIO`, oppure cliccala.
 
-![Menu principale dello script](img/menu.png)
+![Scelta della lingua](img/language.png)
+
+Poi compare il menu principale. Per cambiare lingua usa la voce **L** o clicca la bandiera in alto a destra.
+
+![Menu principale dello script](img/it/menu.png)
 
 ### Passo 2: scegli dove mettere le ROM (voce 1)
 
 Scegli **1, Scegli destinazione**, poi la micro SD (`/media/fat`) oppure la periferica USB (`/media/usb0`, `/media/usb1` e così via, fino a `usb5`).
 
-![Scelta della destinazione](img/destination.png)
+![Scelta della destinazione](img/it/destination.png)
 
 Le ROM andranno nella cartella `games/mame` del dispositivo scelto. Se hai già ROM in un'altra cartella, lo script ti chiede se vuoi spostarle. Per la micro SD puoi anche saltare questo passo, perché è già la scelta predefinita.
 
@@ -86,17 +91,17 @@ Le ROM andranno nella cartella `games/mame` del dispositivo scelto. Se hai già 
 
 Scegli **I, Insert-Coin: setup e aggiornamento**. Se Insert-Coin non c'è ancora, lo script propone di installarlo. Rispondi **Sì**.
 
-![Richiesta di installare Insert-Coin](img/install.png)
+![Richiesta di installare Insert-Coin](img/it/install.png)
 
 Alla fine vedi l'elenco dei file installati e la riga **Risultato**, che deve indicare **0 errori**. Premi `INVIO` e si apre il menu di Insert-Coin:
 
-![Menu di Insert-Coin](img/insertcoin.png)
+![Menu di Insert-Coin](img/it/insertcoin.png)
 
 ### Passo 4: scegli cosa scaricare (voce 1 del menu Insert-Coin)
 
 Scegli **1, Cosa aggiornare**. Attiva le opzioni con `SPAZIO` (la X vuol dire attiva) e salva con `INVIO`.
 
-![Opzioni di aggiornamento](img/options.png)
+![Opzioni di aggiornamento](img/it/options.png)
 
 | Opzione | Cosa fa | All'inizio |
 |---|---|---|
@@ -114,17 +119,17 @@ Se nella MiSTer hai due moduli SDRAM, controlla anche la voce **2, Core**.
 
 Scegli **R, AVVIA AGGIORNAMENTO INSERT-COIN**. Lo script mostra un riepilogo: controlla che la cartella delle ROM sia quella giusta e rispondi **Sì**.
 
-![Riepilogo prima di partire](img/summary.png)
+![Riepilogo prima di partire](img/it/summary.png)
 
 Il primo download delle ROM può durare molto, secondo la tua connessione. Una barra mostra l'avanzamento:
 
-![Avanzamento del download](img/download.png)
+![Avanzamento del download](img/it/download.png)
 
 Se si interrompe, ripeti la voce R: le ROM già scaricate non vengono riprese da capo.
 
 Alla fine controlla la riga **Fine**, che indica quante ROM sono state scaricate e quanti errori ci sono stati:
 
-![Esito del download](img/result.png)
+![Esito del download](img/it/result.png)
 
 ## 5. Giocare
 
@@ -135,13 +140,13 @@ La cartella viene cancellata e ricreata a ogni aggiornamento: non metterci file 
 ## 6. Tenere tutto aggiornato
 
 1. Esegui `update_all`, come al solito.
-2. Apri **insertcoin_mame_storage**, voce **I**, poi **R**.
+2. Apri **insertcoin_manager**, voce **I**, poi **R**.
 
 La voce R aggiorna anche i file di Insert-Coin e scarica solo le ROM che mancano.
 
 > **Attenzione:** usa la voce R e non lo script `update_all_insertcoin`. Quello ufficiale scarica le ROM MAME sempre sulla micro SD, anche se hai scelto l'USB.
 
-Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sostituisci il file. Le tue impostazioni restano.
+Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sostituisci il file. Le tue impostazioni restano. Se avevi `insertcoin_mame_storage.sh` o `insertcoin_mame_storage_lingue.sh`, cancellali dalla cartella `Scripts`.
 
 ## 7. Tutte le voci del menu
 
@@ -161,6 +166,24 @@ Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sosti
 | **7** Verifica file MRA | per sapere a quali giochi manca la ROM |
 | **8** Impostazioni | controlli, numero di tentativi, velocità del mouse e tipo di finestre. I valori iniziali vanno bene per quasi tutti |
 | **9** Storico, errori e registro | per vedere cosa è stato fatto e quali errori ci sono stati |
+| **L** Lingua / Language | per cambiare lingua |
+| **0** Esci | per chiudere lo script |
+
+### Verifica delle ROM (voce 3)
+
+![Verifica veloce o completa](img/it/verify.png)
+
+La verifica **veloce** legge solo le ROM nuove o cambiate, quella **completa** le rilegge tutte. Se trova ROM rovinate, lo script propone di scaricarle di nuovo.
+
+### Impostazioni CRT (voce C)
+
+![Impostazioni CRT](img/it/crt.png)
+
+Scegli **15 kHz** per un televisore e **31 kHz** per un monitor VGA. Hai 10 secondi per confermare: se non vedi niente, non toccare nulla e torna tutto come prima. Con 15 kHz cinese e giapponese non sono disponibili, perché le lettere sono troppo basse.
+
+### Impostazioni (voce 8)
+
+![Impostazioni](img/it/settings.png)
 
 ### Menu I (Insert-Coin)
 
@@ -181,7 +204,7 @@ Per aggiornare questo script, ripeti l'[installazione](#3-installazione) e sosti
 
 Scegli **G** nel menu principale. Si aprono due pannelli: la micro SD a sinistra, la periferica USB a destra. Funziona con il mouse e con la tastiera.
 
-![Gestione risorse](img/files.png)
+![Gestione risorse](img/it/files.png)
 
 ### Copiare o spostare file
 
@@ -191,7 +214,7 @@ Scegli **G** nel menu principale. Si aprono due pannelli: la micro SD a sinistra
 
 Puoi anche usare il **tasto destro**: scegli **Copia** o **Taglia**, vai nella cartella di destinazione e scegli **Incolla qui**.
 
-![Menu del tasto destro](img/files_menu.png)
+![Menu del tasto destro](img/it/files_menu.png)
 
 Ogni copia viene riletta e confrontata con l'originale. Se un file esiste già, lo script chiede cosa fare.
 
@@ -210,6 +233,8 @@ Ogni copia viene riletta e confrontata con l'originale. Se un file esiste già, 
 
 ### Modificare un file di testo
 
+![Editor di testo](img/it/editor.png)
+
 Premi `F4` su un file di testo, ad esempio `MiSTer.ini`. Salva con `F2` ed esci con `F10`. Al primo salvataggio l'originale resta accanto con il nome che finisce in `.bak`. ROM e programmi non si aprono, per non rovinarli.
 
 ### Formattare una chiavetta o un disco USB
@@ -220,7 +245,7 @@ Premi `F4` su un file di testo, ad esempio `MiSTer.ini`. Salva con `F2` ed esci 
 2. Scegli il disco: controlla nome e dimensione.
 3. Scegli il formato e il nome.
 
-![Scelta del formato](img/format.png)
+![Scelta del formato](img/it/format.png)
 
 | Formato | Quando sceglierlo |
 |---|---|
@@ -253,12 +278,12 @@ La micro SD della MiSTer non si può formattare da qui.
 
 **Alcune ROM danno errore durante il download.** Di solito il sito da cui arrivano era occupato. Ripeti la voce 2 più tardi: scarica solo quelle mancanti.
 
-**Dopo una prova CRT lo schermo non si vede.** Aspetta: senza conferma l'immagine torna da sola come prima, al massimo dopo un minuto. Se hai già confermato, collegati con SSH, esegui `bash /media/fat/Scripts/insertcoin_mame_storage.sh --crt-off` e riavvia la MiSTer.
+**Dopo una prova CRT lo schermo non si vede.** Aspetta: senza conferma l'immagine torna da sola come prima, al massimo dopo un minuto. Se hai già confermato, collegati con SSH, esegui `bash /media/fat/Scripts/insertcoin_manager.sh --crt-off` e riavvia la MiSTer.
 
 ## 10. Togliere lo script
 
 1. Se hai attivato le impostazioni CRT, disattivale prima con la voce **C**, **Disattiva**.
-2. Cancella `insertcoin_mame_storage.sh` dalla cartella `Scripts`.
+2. Cancella `insertcoin_manager.sh` dalla cartella `Scripts`.
 
 ROM, giochi e menu Insert-Coin restano dove sono.
 

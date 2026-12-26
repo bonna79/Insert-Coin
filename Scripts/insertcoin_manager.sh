@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-#  Insert-Coin - MAME ROM storage manager (MiSTer FPGA)
+#  Insert-Coin Manager (MiSTer FPGA)
 #
 #  On-screen menu to:
 #   - choose where MAME ROMs are stored: micro SD (/media/fat, default) or a
@@ -40,30 +40,30 @@
 #   script makes sure the folder you choose is the active one.
 #
 #  Usage:
-#   insertcoin_mame_storage_lingue.sh               interactive menu
-#   insertcoin_mame_storage_lingue.sh --download    download missing ROMs (no menu)
-#   insertcoin_mame_storage_lingue.sh --verify [--full]  verify ROMs already present
+#   insertcoin_manager.sh               interactive menu
+#   insertcoin_manager.sh --download    download missing ROMs (no menu)
+#   insertcoin_manager.sh --verify [--full]  verify ROMs already present
 #                                            (--full also re-reads unchanged ROMs)
-#   insertcoin_mame_storage_lingue.sh --history     operation history and errors
-#   insertcoin_mame_storage_lingue.sh --insertcoin  Insert-Coin setup menu (setup.ini) and update
-#   insertcoin_mame_storage_lingue.sh --ic-update   Insert-Coin update without menu (run.sh + ROMs)
-#   insertcoin_mame_storage_lingue.sh --ic-install  install / update only the Insert-Coin files (official list)
-#   insertcoin_mame_storage_lingue.sh --neogeo | --gnw   Neo Geo ROMs / Game & Watch (SD or USB)
-#   insertcoin_mame_storage_lingue.sh --crt         CRT settings (VGA output of menu and scripts)
-#   insertcoin_mame_storage_lingue.sh --crt-off     emergency: remove the CRT settings from MiSTer.ini
-#   insertcoin_mame_storage_lingue.sh --files       "Gestione risorse": file manager SD / USB (mouse)
-#   insertcoin_mame_storage_lingue.sh --edit FILE   DOS style text editor (keeps line endings, .bak)
-#   insertcoin_mame_storage_lingue.sh --language [it|en|es|fr|de|zh|ja]   choose the language
+#   insertcoin_manager.sh --history     operation history and errors
+#   insertcoin_manager.sh --insertcoin  Insert-Coin setup menu (setup.ini) and update
+#   insertcoin_manager.sh --ic-update   Insert-Coin update without menu (run.sh + ROMs)
+#   insertcoin_manager.sh --ic-install  install / update only the Insert-Coin files (official list)
+#   insertcoin_manager.sh --neogeo | --gnw   Neo Geo ROMs / Game & Watch (SD or USB)
+#   insertcoin_manager.sh --crt         CRT settings (VGA output of menu and scripts)
+#   insertcoin_manager.sh --crt-off     emergency: remove the CRT settings from MiSTer.ini
+#   insertcoin_manager.sh --files       "Gestione risorse": file manager SD / USB (mouse)
+#   insertcoin_manager.sh --edit FILE   DOS style text editor (keeps line endings, .bak)
+#   insertcoin_manager.sh --language [it|en|es|fr|de|zh|ja]   choose the language
 #                                            (MS_LANG=en in the environment: this run only)
-#   insertcoin_mame_storage_lingue.sh --db-status   ROM database summary
-#   insertcoin_mame_storage_lingue.sh --duplicates [--yes]  report (and remove) duplicates
-#   insertcoin_mame_storage_lingue.sh --check-mra   check .mra -> ROM resolution
-#   insertcoin_mame_storage_lingue.sh --print-mame-dir   folder MiSTer actually uses
-#   insertcoin_mame_storage_lingue.sh --print-dest       configured destination folder
-#   MS_LIB_ONLY=1 source insertcoin_mame_storage_lingue.sh   load functions only
+#   insertcoin_manager.sh --db-status   ROM database summary
+#   insertcoin_manager.sh --duplicates [--yes]  report (and remove) duplicates
+#   insertcoin_manager.sh --check-mra   check .mra -> ROM resolution
+#   insertcoin_manager.sh --print-mame-dir   folder MiSTer actually uses
+#   insertcoin_manager.sh --print-dest       configured destination folder
+#   MS_LIB_ONLY=1 source insertcoin_manager.sh   load functions only
 # =============================================================================
 
-MS_VERSION="1.8.0"
+MS_VERSION="1.8.1"
 
 # ----- paths (overridable through the environment, used by the test suite) --
 MS_BASE="${MS_BASE:-/media/fat}"
@@ -478,7 +478,7 @@ ms_config_save() {  # atomic write + read back check
    local tmp="$MS_INI.tmp.$$"
    {
       echo "; Insert-Coin MAME storage settings (edit from the menu:"
-      echo ";   /media/fat/Scripts/insertcoin_mame_storage_lingue.sh)"
+      echo ";   /media/fat/Scripts/insertcoin_manager.sh)"
       echo "[mame_storage]"
       echo "target=$MS_CFG_TARGET"
       echo "verify_md5=$MS_CFG_VERIFY_MD5"
@@ -7202,7 +7202,7 @@ ms_edit_file() {  # file : DOS style editor on one file
 # =============================================================================
 #  User interface (dialog when available, plain text otherwise)
 # =============================================================================
-MS_TITLE="Insert-Coin - ROM MAME"
+MS_TITLE="Insert-Coin Manager"
 
 ms_have_dialog() {
    [ -z "$MS_NO_DIALOG" ] || return 1
