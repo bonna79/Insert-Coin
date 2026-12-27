@@ -53,10 +53,11 @@ function dl {
 }
 
 # --- Insert-Coin MAME storage manager (optional) -----------------------------
-# When /media/fat/Scripts/insertcoin_mame_storage.sh is installed, ROMs go to
+# When /media/fat/Scripts/insertcoin_manager.sh is installed, ROMs go to
 # the destination chosen in its menu (micro SD or USB) and every download is
 # verified (size/MD5, zip test, read-back). Without it nothing changes.
-MS_SCRIPT="/media/fat/Scripts/insertcoin_mame_storage.sh"
+MS_SCRIPT="/media/fat/Scripts/insertcoin_manager.sh"
+[ -f "$MS_SCRIPT" ] || MS_SCRIPT="/media/fat/Scripts/insertcoin_mame_storage.sh"   # name up to 1.8.0
 if [ -f "$MS_SCRIPT" ]; then
    # shellcheck source=/dev/null
    MS_LIB_ONLY=1 source "$MS_SCRIPT"

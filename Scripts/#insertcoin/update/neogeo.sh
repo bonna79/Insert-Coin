@@ -21,8 +21,8 @@ function identify_folder {
 #   des_mame=$des_games/mame
 #else
    des_games=$SD/games
-   # mame folder really used by MiSTer (micro SD or USB, see insertcoin_mame_storage.sh)
-   MAME_DIR=$(bash /media/fat/Scripts/insertcoin_mame_storage.sh --print-mame-dir 2>/dev/null); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
+   # mame folder really used by MiSTer (micro SD or USB, see insertcoin_manager.sh)
+   MAME_DIR=$(for s in insertcoin_manager insertcoin_mame_storage; do [ ! -f "/media/fat/Scripts/$s.sh" ] || { bash "/media/fat/Scripts/$s.sh" --print-mame-dir 2>/dev/null; break; }; done); [ -n "$MAME_DIR" ] || MAME_DIR=/media/fat/games/mame
    des_mame=$MAME_DIR
 #fi
 if ! [ -d "$des_games" ]; then

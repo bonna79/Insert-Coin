@@ -1,17 +1,16 @@
-# Technical notes: `insertcoin_mame_storage.sh`
+# Technical notes: `insertcoin_manager.sh`
 
 How the script works in detail, and its command-line options. If you only want to install and use it, read the guide: [English](GUIDE_EN.md) · [Italiano](GUIDA_IT.md) · [main page](../../README.md)
 
 ## MAME ROMs on micro SD or USB
 
 
-Run **insertcoin_mame_storage** from the MiSTer *Scripts* menu (file
-`/media/fat/Scripts/insertcoin_mame_storage.sh`). The names below are
-the Italian ones; the menu is available in five languages (item **L**).
+Run **insertcoin_manager** from the MiSTer *Scripts* menu (file
+`/media/fat/Scripts/insertcoin_manager.sh`). The names below are
+the Italian ones; the menu is available in seven languages (item **L**).
 
-`insertcoin_mame_storage_lingue.sh` (1.8.0) is the same script in seven languages:
-it adds real accents, Simplified Chinese (`zh`) and Japanese (`ja`). The console
-has no Chinese or Japanese characters, so the windows draw them on `/dev/fb0` with
+From 1.8.1 the script has real accents, Simplified Chinese (`zh`) and Japanese
+(`ja`). The console has no Chinese or Japanese characters, so the windows draw them on `/dev/fb0` with
 the dots of [GNU Unifont](https://unifoundry.com/unifont/). Where that is not
 possible (15 kHz CRT, classic `dialog` windows) these two languages become English.
 
@@ -28,7 +27,7 @@ possible (15 kHz CRT, classic `dialog` windows) these two languages become Engli
 | ROM non usate da MiSTer | for mame folders MiSTer ignores (e.g. the SD after choosing USB): move them to the active folder, delete only the copies already present there, or delete everything (double confirmation, "No" preselected) |
 | Verifica file MRA | checks that every `zip="…"` of every `.mra` exists in the mame folder MiSTer really uses and that the zip contains every part CRC the `.mra` asks for (the `md5` of an `.mra` is computed by MiSTer on the assembled ROM, not on the zip). Dead symbolic links and linked folders are skipped and listed. A database (`mame_storage/mra_db.json`) remembers every .mra and zip already read, so later runs only read what was added or changed |
 | Storico, errori e registro | history of every operation (summaries, newest first), every error recorded, ROM database status (verified, bad, present but never verified, missing) and the technical log |
-| L – Lingua / Language | Italian, English, Spanish, French or German, chosen from the flags (also with a click on the flag in the top right corner of the main menu). Asked the first time the script starts, saved as `language=` in `mame_storage.ini`. From the command line: `--language en`; for one run only: `MS_LANG=en` |
+| L – Lingua / Language | Italian, English, Spanish, French, German, Simplified Chinese or Japanese, chosen from the flags (also with a click on the flag in the top right corner of the main menu). Asked the first time the script starts, saved as `language=` in `mame_storage.ini`. From the command line: `--language en`; for one run only: `MS_LANG=en` |
 | Impostazioni | saved immediately in `/media/fat/Scripts/#insertcoin/mame_storage.ini` |
 
 Long jobs (download, verify, duplicates, migration, MRA check) run behind a progress window with a 0–100% bar and the current file; the details are shown at the end.
@@ -130,7 +129,7 @@ cores and games.
   MiSTer. An active one is still recognised and can be turned off.
 - HDMI always shows the same menu picture as VGA (scaled). It does not work
   with `vga_scaler=1` or `direct_video=1` (the script says so).
-- Emergency: `insertcoin_mame_storage.sh --crt-off` over SSH, or delete the
+- Emergency: `insertcoin_manager.sh --crt-off` over SSH, or delete the
   block starting with `; >>> insertcoin_mame_storage` at the end of
   `MiSTer.ini` (the original is saved once as `MiSTer.ini.ms_crt_orig`).
 
@@ -164,5 +163,5 @@ longer sticks to the next output line over SSH.
 `--download`, `--verify [--full]`, `--history`, `--db-status`,
 `--duplicates [--yes]`, `--check-mra`, `--insertcoin`, `--ic-install`,
 `--ic-update`, `--neogeo [--copy]`, `--gnw [--copy]`, `--crt`, `--crt-off`,
-`--files`, `--edit FILE`, `--language [it|en|es|fr|de]`,
+`--files`, `--edit FILE`, `--language [it|en|es|fr|de|zh|ja]`,
 `--print-mame-dir`, `--print-dest`, `--status`, `--help`.
