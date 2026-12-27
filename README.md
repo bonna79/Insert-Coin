@@ -1,3 +1,5 @@
+![Insert Coin ROM MAME => Insert-Coin Manager](.github/guide/img/banner.png)
+
 # Insert-Coin Manager per MiSTer FPGA
 
 **🇮🇹 [Italiano](#-italiano) · 🇬🇧 [English](#-english)**
